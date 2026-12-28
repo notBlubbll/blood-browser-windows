@@ -1,0 +1,11 @@
+{
+  "name": "blood-browser-windows-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node tests/puppeteer-smoke.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "24.43.1"
+  }
+}
