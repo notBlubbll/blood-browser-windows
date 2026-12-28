@@ -1,42 +1,53 @@
-# Native Windows CDP port
+# Native Windows CDP
 
-The first milestone is a persistent `blood-browser.exe serve --cdp --port 9222` that accepts successive `puppeteer.connect({browserURL})` clients. Keep one server process alive. Start a child for each new page and allow repeated navigations within that page. Reusing the same child for unrelated pages can wait until cleanup is measurable.
+The [Windows CDP patch](../patches/0002-windows-cdp.patch) enables `serve --cdp` in the upstream Windows CLI. The program runs natively on Windows x64. The build workflow compiles it on Linux. See the [verified build and Windows tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52372922971) for [upstream 658e97f](https://github.com/context-dot-dev/blood-browser/tree/658e97f65d88883c766573f0af973c47211acc61) and Blood 0.0.21.
 
-This is a proposed design. Paths below refer to [upstream 658e97f](https://github.com/context-dot-dev/blood-browser/tree/658e97f65d88883c766573f0af973c47211acc61/pkg/app) under `pkg/app/`. The matching [Blood standard library](https://github.com/anomalyco/blood/tree/v0.0.21/std) is version 0.0.21. Recheck the APIs when updating the source.
-
-## What to reuse
-
-Keep the upstream renderer, network stack, Windows certificate helper, CDP dispatch tables, WebSocket listener and page framing. Windows already renders individual pages. The missing integration sits between the server and its children. For example, [pool.blood:119–151](https://github.com/context-dot-dev/blood-browser/blob/658e97f65d88883c766573f0af973c47211acc61/pkg/app/pool.blood#L119-L151) creates a Unix socket pair, duplicates one endpoint onto descriptor 0 and starts the child with POSIX spawn actions. Simply removing the CLI guards would make those paths reachable.
-
-## First patch series
-
-1. **Isolate child transport.** Move spawn, read, write, shutdown and close operations behind a small interface. Begin with the existing Unix behavior. Update `worker.blood:77–126`, `cdp_page.blood:292–294` and `cdp_cycle.blood:34–79,98–110,146–200,341` to pass the actual channel into `Line.open`, the reader and the writer. Preserve frame boundaries, short reads/writes, backpressure and EOF. Run the existing Unix CDP tests before adding Windows behavior.
-2. **Implement and test a Windows channel.** Evaluate `std.sys.spawn_io` (`std/sys/process/capture.blood`) with an owned child handle and a dedicated loopback socket. Blood's Windows poller uses `WSAPoll` (`std/sys/pal/win/poll.blood`), which accepts sockets only. Use `std.sys.Net` for socket operations; Blood's descriptors are indexes into its own Windows handle table. Retain the current child environment filtering. Bind the internal listener to an ephemeral loopback port and authenticate just the intended child before accepting frames. Use a private inherited channel for bootstrap data. Close the listener on success or timeout. Verify the spawn API supports the required inheritance and lifecycle before committing to this design.
-3. **Own child lifetimes.** Replace POSIX wait/kill in `cdp_front.blood` (`stop_page`, `reap`, `serve_profile`), `cdp_target.blood` (`page_crashed`) and `cdp_pool.blood` (`discard_spare`). Keep process handles until exit is observed. Socket EOF alone cannot confirm exit. Exercise timeout, cancellation, crash and server exit. Check Windows Job Object ownership and kill-on-close semantics so children cannot outlive a failed server. Replace POSIX limits in `worker.blood:206–216` with Windows enforcement and document any unsupported limits.
-4. **Wire up page assignment.** Update `cdp_front.blood` (`put`, `peer_event`, `assign_page`, `accept_peers`) to use the transport. Start with `process_per_page = true` in `cdp_cli.blood`. Keep the Linux prepared-page launcher off and skip `prime_pool` and `park_page`. `cdp_cycle.blood:282–296` checks `/proc/self/fd` or `/dev/fd` before reusing a child. Windows needs its own resource baseline first.
-5. **Expose the supported command.** Only after the channel and cleanup tests pass, enable the `CDP_PAGE_ARG` and CDP server branches in [main.blood:13–53](https://github.com/context-dot-dev/blood-browser/blob/658e97f65d88883c766573f0af973c47211acc61/pkg/app/main.blood#L13-L53). Preserve `__windows_root`. Leave plain HTTP `serve`, WebDriver, MCP, `--remote-debugging-pipe` and pooled workers gated. Review `package.blood` FFI declarations and function capability requirements as new code becomes reachable. Test Ctrl+C while the server is idle.
-
-## Acceptance on Windows x64
-
-Build the patched CLI using the [build instructions](../README.md#build-and-test). Verify `version`, `doctor` and the existing upstream Windows CLI smoke suite first. In a separate terminal, launch the future server on a private test machine:
+## Operation
 
 ```powershell
 .\out\blood-browser-windows-x64.exe serve --cdp --port 9222
 ```
 
-From the port repository:
+Only loopback TCP listeners are supported. Keep the port private. Clients with access to the default unauthenticated listener can control a browser with access to local files and private networks. Use a dedicated test account and trusted pages. The process boundary provides crash recovery; the page runs with the caller's Windows privileges.
+
+Keep the Puppeteer connection and page open across navigations to avoid worker startup and font discovery. Each client gets a private context by default. `browser.disconnect()` leaves the server running and releases the client's context. The upstream CDP implementation reports a Chrome-compatible product string. The executable launched by the tests is Blood Browser.
+
+## Implementation
+
+- `pkg/app/main.blood` and `cdp_cli.blood` enable the CDP server and its private child entry point. Windows forces `process_per_page`. Plain HTTP `serve`, WebDriver, MCP, remote debugging pipes and the Unix worker pool remain unsupported.
+- `pkg/app/cdp_wire.blood` uses a temporary loopback listener for each new page. `packaging/windows/cdp_process.c` starts the same executable suspended, assigns it to a kill-on-close Job Object and forwards the port and a fresh 32-byte random value through a private, inherited pipe. Only allowlisted environment variables reach the child. The parent verifies the value before processing frames. The startup handshake runs synchronously, so a failed launch can delay other clients for several seconds.
+- `packaging/windows/cdp_socket.c` maps Blood descriptors to nonblocking Winsock sockets. Blood retains socket ownership. `cdp_front.blood` uses the upstream poller, HTTP discovery and WebSocket dispatch. `cdp_cycle.blood` registers the page channel with the Windows poller. The renderer, page protocol and PNG encoder come from upstream.
+- The supervisor tracks up to 32 page processes, including initial blank pages and children awaiting exit. The front loop reaps terminated processes and checks for Windows console events at least every 100 ms while idle. The Unix worker resource limits and process recycling are disabled. Job Objects enforce lifetime, without a hard Windows memory limit.
+
+## Tests
+
+From the repository root with Node.js 20+ and the executable in `out/`:
 
 ```powershell
 npm ci --ignore-scripts
-npm run smoke
+node tests/windows-cdp.mjs
+node tests/windows-lifecycle.mjs
+```
+
+Both programs start and stop their own server on an ephemeral port. An optional first argument specifies the executable. The first test connects twice, verifies DOM, image dimensions and Base64 PNG data, and checks that the browser ID remains the same. The second test closes one page, forcibly stops another, verifies a new page can execute JavaScript, and stops the server with a live worker to check cleanup. A page crash message is expected in the second test.
+
+For timings on a server you already launched, run:
+
+```powershell
+$env:BB_SAMPLES = '25'
+$env:BB_CAPTURE = 'out\local-cdp'
 npm run smoke
 ```
 
-Both runs must connect to the same server. Each creates its own page, loads two distinct local documents with JavaScript and an embedded image, checks Base64 PNG output, closes its page, disconnects and probes `/json/version`. The timed interval begins immediately before the second navigation and ends when the Base64 screenshot arrives. Browser launch, connection, warm-up and assertions are outside that interval.
+This writes `out/local-cdp.b64` and `out/local-cdp.png` from the first timed capture. Each sample navigates the same page to a local, uncached HTML document with JavaScript and an embedded image, then requests a 640×400 Base64 PNG. The total starts before navigation and ends on receipt of the screenshot. Startup, connection, warm-up, assertions and disk writes are excluded. Results depend on the fixture, machine and load. Long-running memory use, hung-page recovery and unattended service operation still need testing.
 
-Separately verify that a hung page times out, a child crash leaves the server usable, no child survives shutdown, and handle count and memory stay bounded across repeated connections. Compare screenshot pixels with a known fixture before treating faster timing as an improvement. A Chromium run only validates the test harness.
+### Windows x64 test results
 
-## Follow-up patches
+On the development machine with default font discovery, `BB_SAMPLES=100` and `node tests/windows-cdp.mjs` produced the following medians. Each client used a new page in the same server. Each column is calculated independently.
 
-- **HTTP service:** port `serve.blood` and the worker pool in `pool.blood`. Use buffered transfers on Windows where `pool_payload.blood` uses Linux `memfd_create`, `pipe2`, `splice` or `sendfile`. Replace `/proc` memory sampling with Windows process metrics. Update the Windows `serve` expectation in `tests/smoke/smoke.mjs:139–143` when support lands.
-- **Reuse and unattended operation:** verify handle and memory baselines, cross-page cleanup and worker retirement before enabling spares. Measure process startup, browser connection, same-page navigation, paint and Base64 delivery separately. Add restart supervision only after long-running tests pass.
+| Client | Navigation | Base64 screenshot | Total |
+| --- | ---: | ---: | ---: |
+| 1 | 7.29 ms | 6.69 ms | 14.06 ms |
+| 2 | 6.79 ms | 6.44 ms | 13.23 ms |
+
+The upstream `tests/smoke/smoke.mjs --js` suite passed 49 of 50 checks here. Its `depth: command line` fixture exceeded the default 5-second script settling limit, also reproduced on the pre-CDP baseline. With `--settle-ms 20000` added only to that fixture's `eval` invocation in a temporary copy, all 50 checks passed. The browser defaults and upstream tests are unchanged.

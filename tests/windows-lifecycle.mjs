@@ -17,7 +17,7 @@ function children() {
     Where-Object { $_.CommandLine -match ' __cdp-page$' } |
     Select-Object -ExpandProperty ProcessId`;
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
-    { timeout: 15000, encoding: 'utf8' }).trim().split(/\s+/).filter(Boolean).map(Number);
+    { timeout: 60000, encoding: 'utf8' }).trim().split(/\s+/).filter(Boolean).map(Number);
 }
 async function expectExit(pid) {
   for (let i = 0; i < 50; i++) {

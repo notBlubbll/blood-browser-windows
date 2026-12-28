@@ -1,8 +1,41 @@
 # Blood Browser for Windows
 
-Preparation for a native Windows `serve --cdp` port of [Blood Browser](https://github.com/context-dot-dev/blood-browser). The target is a persistent local browser that Puppeteer can connect to, navigate and capture repeatedly.
+An experimental native Windows x64 port of [Blood Browser](https://github.com/context-dot-dev/blood-browser) with a persistent loopback CDP server. Puppeteer can navigate and capture repeatedly using one warm page.
 
-**Status:** Source preparation and a first Windows font patch are available. The upstream Windows CLI still rejects `serve`. This repository does not yet ship a working CDP server. See the [port plan](docs/windows-port.md).
+The [Windows build and tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52372922971) passed with upstream `658e97f`. See [Windows support and limits](docs/windows-port.md). Keep the debugging port private: a local client can control the browser and access local files. Use only with trusted content.
+
+## Run on Windows
+
+Place the executable from the build in `out/`. Start the server in one terminal:
+
+```powershell
+.\out\blood-browser-windows-x64.exe serve --cdp --port 9222
+```
+
+In another terminal, with Node.js 20+:
+
+```powershell
+npm ci --ignore-scripts
+npm run smoke
+```
+
+To keep a page warm in your own Node.js module:
+
+```js
+import puppeteer from 'puppeteer-core';
+const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222' });
+try {
+  const page = await browser.newPage();
+  for (const url of ['https://example.com/', 'https://example.org/']) {
+    await page.goto(url, { waitUntil: 'load' });
+    const base64 = await page.screenshot({ type: 'png', encoding: 'base64' });
+    console.log(url, base64.length);
+  }
+  await page.close();
+} finally {
+  await browser.disconnect();
+}
+```
 
 ## Get the current engine
 
@@ -39,7 +72,7 @@ Edit `work/source/`. Existing patches are already staged there. To turn new chan
 
 ```powershell
 git -C work/source diff --check
-git -C work/source diff --binary --output=../../patches/0002-example.patch
+git -C work/source diff --binary --output=../../patches/0003-example.patch
 ```
 
 Inspect the patch and back up your edits. Restore only the edits you have exported to the staged baseline and move any new files out of the worktree. Re-run preparation, review `git -C work/source diff --cached`, then commit the patch in the parent repository. Do not commit generated source, dependencies or binaries here.
@@ -59,16 +92,9 @@ bash scripts/build-windows.sh
 
 `python -m unittest discover -s tests` exercises refresh, revision selection, conflicting patches and local edit protection with a disposable Git repository. The [compatibility workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/upstream.yml) also checks patch application against upstream on pushes, pull requests, manual runs and weekly. It never writes to the repository. A green check covers source preparation and script syntax only.
 
-The separate [Windows CLI workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml) is manual. Supply a reviewed, full upstream SHA. It cross-compiles on Ubuntu, then tests font discovery and Base64 PNG output on Windows. The installer digest is pinned; review it when changing toolchains. The workflow retains its candidate artifact for three days and does not publish releases.
+The [Windows build workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml) is manual. Supply a reviewed, full upstream SHA. It cross-compiles on Ubuntu, then tests font discovery, Base64 PNG output, Puppeteer reconnects and worker cleanup on Windows. The installer digest is pinned; review it when changing toolchains. The `windows-cli-candidate` artifact includes the executable, checksum, revision and licenses for three days.
 
-For the future CDP milestone, use Node.js 20+ and a running test server on `127.0.0.1:9222`:
-
-```powershell
-npm ci --ignore-scripts
-npm run smoke
-```
-
-The test uses `puppeteer-core` and a loopback HTTP fixture. It expects an existing browser. Keep the debugging listener local.
+See [tests and timing options](docs/windows-port.md#tests) for the automated launchers and repeatable screenshot benchmark.
 
 ## Upstream attribution
 
