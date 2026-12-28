@@ -1,0 +1,38 @@
+name: Check upstream compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '26 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Blood Browser branch, tag or full commit SHA
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test local patch handling
+        run: python3 -m unittest discover -s tests
+      - name: Prepare Windows sources
+        env:
+          UPSTREAM_REF: ${{ inputs.ref || 'main' }}
+        run: |
+          python3 scripts/prepare.py --ref "$UPSTREAM_REF"
+          git -C work/source diff --cached --check
+          echo "Upstream: $(git -C work/source rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check entrypoint syntax
+        run: |
+          bash -n scripts/build-windows.sh
+          node --check tests/puppeteer-smoke.mjs
