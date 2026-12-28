@@ -1,0 +1,29 @@
+diff --git a/pkg/netio/files.blood b/pkg/netio/files.blood
+--- a/pkg/netio/files.blood
++++ b/pkg/netio/files.blood
+@@ -24,6 +24,14 @@ pub fn host_paths(config: Config) -> Config needs { std.sys.Env } {
+         let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+         if c.data_home.is_empty() { c.data_home = local.clone() }
+         if c.profile_dir.is_empty() && !local.is_empty() { c.profile_dir = std.path.join(local, "blood-browser") }
++        if c.font_dirs.is_empty() {
++            let custom = std.sys.Env.var("BLOOD_WINDOWS_FONT_DIR") ?? ""
++            if !custom.is_empty() {
++                c.font_dirs.push(custom.clone())
++                if !c.profile_dir.is_empty() { c.profile_dir = std.path.join(c.profile_dir, "custom-fonts") }
++                return c
++            }
++        }
+         if c.font_dirs.is_empty() {
+             let system = std.sys.Env.var("SystemRoot") ?? "C:/Windows"
+             c.font_dirs.push(std.path.join(system, "Fonts"))
+diff --git a/pkg/app/reference.blood b/pkg/app/reference.blood
+--- a/pkg/app/reference.blood
++++ b/pkg/app/reference.blood
+@@ -80,6 +80,7 @@
+         Pair { name: "USERPROFILE", value: "Windows user home directory." },
+         Pair { name: "LOCALAPPDATA", value: "Windows user data directory for fonts and the blood-browser profile directory." },
+         Pair { name: "SystemRoot", value: "Windows system directory for font discovery. Defaults to C:/Windows." },
++        Pair { name: "BLOOD_WINDOWS_FONT_DIR", value: "Optional Windows directory replacing system and user font discovery." },
+         Pair { name: "HOME", value: "Base directory for user fonts and default cache paths." },
+         Pair { name: "XDG_DATA_HOME", value: "User data directory for font discovery. Defaults to .local/share under HOME." },
+         Pair { name: "XDG_CACHE_HOME", value: "Cache root. Defaults to Library/Caches on macOS, .cache elsewhere, under HOME." },
