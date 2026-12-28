@@ -56,6 +56,13 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
       - uses: actions/download-artifact@v4
         with:
           name: windows-cli-candidate
@@ -77,3 +84,4 @@ jobs:
           }
           $result = & $browser screenshot --html '<p style="font-family:Arial">Windows</p>' --json | ConvertFrom-Json
           if (!$result.base64.StartsWith('iVBORw0KGgo')) { throw 'Expected a Base64 PNG' }
+          node tests/windows-cdp.mjs $browser

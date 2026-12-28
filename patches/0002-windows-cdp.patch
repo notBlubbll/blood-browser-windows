@@ -1,0 +1,1220 @@
+diff --git a/packaging/windows/build-x64.sh b/packaging/windows/build-x64.sh
+index 70ab198..4ff00e8 100755
+--- a/packaging/windows/build-x64.sh
++++ b/packaging/windows/build-x64.sh
+@@ -27,6 +27,9 @@ while IFS= read -r line; do
+ done < MANIFEST.txt
+ "$trip-gcc" -c "$root/packaging/windows/stack-probe.S" -o "$obj/stack-probe.o"
+ "$trip-gcc" -O2 -c "$root/packaging/windows/roots.c" -o "$obj/roots.o"
++for part in cdp_process cdp_socket; do
++  "$trip-gcc" -O2 -Wall -c "$root/packaging/windows/$part.c" -o "$obj/$part.o"
++done
+ "$trip-gcc" -c "$root/packaging/windows/fltused.c" -o "$obj/fltused.o"
+ # blood0.res names the compiler and its version, but it also holds the manifest that turns on UTF-8 and long paths.
+ # Link both files. LLD keeps the first of two equal resources, so version.res must stay before blood0.res.
+diff --git a/packaging/windows/cdp_process.c b/packaging/windows/cdp_process.c
+new file mode 100644
+index 0000000..cf6cd2d
+--- /dev/null
++++ b/packaging/windows/cdp_process.c
+@@ -0,0 +1,558 @@
++// Native Windows CDP worker launch and lifecycle for Blood Browser.
++//
++// The CDP front process launches the very executable it is running as with the
++// single argument "__cdp-page". Each child is created suspended, placed in its
++// own kill-on-close Job Object, and given a private bootstrap over an anonymous
++// pipe on stdin (port followed by 32 random bytes). The command line never
++// carries the port or the random bytes, and the child inherits no handle other
++// than the bootstrap pipe's read end.
++//
++// Exported API (cdecl):
++//   int bb_spawn(int port);
++//   int bb_child_port(void);
++//   int bb_hello(uint64_t native_socket);
++//   int bb_verify(int pid, uint64_t native_socket);
++//   int bb_kill(int pid);
++//   int bb_wait(int pid, int nowait);
++
++#ifndef _WIN32_WINNT
++#define _WIN32_WINNT 0x0601
++#endif
++#define WIN32_LEAN_AND_MEAN
++
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <windows.h>
++#include <bcrypt.h>
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++#define BB_MAX_CHILDREN 32
++#define BB_BOOTSTRAP_SIZE 36
++#define BB_SECRET_SIZE 32
++#define BB_BOOTSTRAP_PORT(port) ((unsigned int)(port))
++#define BB_IO_TIMEOUT_MS 3000u
++
++typedef struct Child {
++    int used;
++    DWORD pid;
++    HANDLE process;
++    HANDLE job;
++    int port;
++    unsigned char secret[BB_SECRET_SIZE];
++} Child;
++
++static Child g_children[BB_MAX_CHILDREN];
++
++// Child-side state: the 32 private bytes received over stdin.
++static int g_child_ready;
++static int g_child_port;
++static unsigned char g_child_secret[BB_SECRET_SIZE];
++
++static void bb_wipe(void *ptr, size_t size) {
++    volatile unsigned char *p = (volatile unsigned char *)ptr;
++    while (size--) *p++ = 0;
++}
++
++static int bb_wide_ieq(const wchar_t *a, const wchar_t *b, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        wchar_t ca = a[i];
++        wchar_t cb = b[i];
++        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca + (L'a' - L'A'));
++        if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb + (L'a' - L'A'));
++        if (ca != cb) return 0;
++    }
++    return 1;
++}
++
++// Variables a page process has no business seeing (pkg/app/pool.blood HIDDEN_ENV),
++// matched case-insensitively.
++static int bb_hidden_env_name(const wchar_t *name, size_t len) {
++    static const wchar_t *const hidden[] = {
++        L"BLOOD_BROWSER_TOKEN",
++        L"CREDENTIALS_DIRECTORY",
++        L"NOTIFY_SOCKET",
++        L"INVOCATION_ID"
++    };
++    for (size_t i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++) {
++        if (wcslen(hidden[i]) == len && bb_wide_ieq(name, hidden[i], len)) return 1;
++    }
++    return 0;
++}
++
++// The only parent environment variables a CDP page process receives. Anything
++// not listed here (tokens, API keys, proxy credentials, ...) is dropped.
++static int bb_allowed_env_name(const wchar_t *name, size_t len) {
++    static const wchar_t *const allowed[] = {
++        L"SystemRoot",
++        L"windir",
++        L"SystemDrive",
++        L"ComSpec",
++        L"PATHEXT",
++        L"PATH",
++        L"TEMP",
++        L"TMP",
++        L"USERPROFILE",
++        L"LOCALAPPDATA",
++        L"APPDATA",
++        L"ProgramData",
++        L"ProgramFiles",
++        L"ProgramFiles(x86)",
++        L"ProgramW6432",
++        L"CommonProgramFiles",
++        L"CommonProgramFiles(x86)",
++        L"CommonProgramW6432",
++        L"PUBLIC",
++        L"HOMEDRIVE",
++        L"HOMEPATH",
++        L"NUMBER_OF_PROCESSORS",
++        L"PROCESSOR_ARCHITECTURE",
++        L"OS",
++        L"USERNAME",
++        L"BLOOD_WINDOWS_FONT_DIR"
++    };
++    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++        if (wcslen(allowed[i]) == len && bb_wide_ieq(name, allowed[i], len)) return 1;
++    }
++    return 0;
++}
++
++static int bb_env_name_cmp(const void *pa, const void *pb) {
++    const wchar_t *a = *(const wchar_t *const *)pa;
++    const wchar_t *b = *(const wchar_t *const *)pb;
++    size_t la = 0, lb = 0;
++    while (a[la] && a[la] != L'=') la++;
++    while (b[lb] && b[lb] != L'=') lb++;
++    size_t n = la < lb ? la : lb;
++    for (size_t i = 0; i < n; i++) {
++        wchar_t ca = a[i], cb = b[i];
++        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca + (L'a' - L'A'));
++        if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb + (L'a' - L'A'));
++        if (ca != cb) return ca < cb ? -1 : 1;
++    }
++    if (la != lb) return la < lb ? -1 : 1;
++    return 0;
++}
++
++// Builds a sorted, double-NUL-terminated Unicode environment block containing
++// only allowlisted variables (which excludes every hidden variable).
++static wchar_t *bb_build_child_env(void) {
++    LPWCH block = GetEnvironmentStringsW();
++    if (!block) return NULL;
++
++    size_t capacity = 64;
++    size_t count = 0;
++    const wchar_t **items = (const wchar_t **)malloc(capacity * sizeof(*items));
++    if (!items) {
++        FreeEnvironmentStringsW(block);
++        return NULL;
++    }
++
++    const wchar_t *p = block;
++    while (*p) {
++        size_t len = wcslen(p);
++        const wchar_t *eq = wcschr(p, L'=');
++        if (eq && eq != p) {
++            size_t nlen = (size_t)(eq - p);
++            if (!bb_hidden_env_name(p, nlen) && bb_allowed_env_name(p, nlen)) {
++                if (count == capacity) {
++                    size_t grown = capacity * 2;
++                    const wchar_t **next = (const wchar_t **)realloc(items, grown * sizeof(*items));
++                    if (!next) {
++                        free(items);
++                        FreeEnvironmentStringsW(block);
++                        return NULL;
++                    }
++                    items = next;
++                    capacity = grown;
++                }
++                items[count++] = p;
++            }
++        }
++        p += len + 1;
++    }
++
++    qsort(items, count, sizeof(*items), bb_env_name_cmp);
++
++    size_t total = 2;
++    for (size_t i = 0; i < count; i++) total += wcslen(items[i]) + 1;
++
++    wchar_t *env = (wchar_t *)malloc(total * sizeof(wchar_t));
++    if (env) {
++        size_t at = 0;
++        for (size_t i = 0; i < count; i++) {
++            size_t len = wcslen(items[i]) + 1;
++            memcpy(env + at, items[i], len * sizeof(wchar_t));
++            at += len;
++        }
++        env[at] = env[at + 1] = 0;
++    }
++
++    free(items);
++    FreeEnvironmentStringsW(block);
++    return env;
++}
++
++// Quotes one argv element following the CreateProcessW rules.
++static size_t bb_quote_arg(wchar_t *out, const wchar_t *arg) {
++    size_t i = 0, o = 0;
++    out[o++] = L'"';
++    while (arg[i]) {
++        size_t backslashes = 0;
++        while (arg[i] == L'\\') {
++            i++;
++            backslashes++;
++        }
++        if (arg[i] == L'\0') {
++            for (size_t k = 0; k < backslashes * 2; k++) out[o++] = L'\\';
++            break;
++        } else if (arg[i] == L'"') {
++            for (size_t k = 0; k < backslashes * 2 + 1; k++) out[o++] = L'\\';
++            out[o++] = L'"';
++            i++;
++        } else {
++            for (size_t k = 0; k < backslashes; k++) out[o++] = L'\\';
++            out[o++] = arg[i];
++            i++;
++        }
++    }
++    out[o++] = L'"';
++    out[o] = 0;
++    return o;
++}
++
++static Child *bb_find_child(int pid) {
++    if (pid <= 0) return NULL;
++    for (int i = 0; i < BB_MAX_CHILDREN; i++) {
++        if (g_children[i].used && g_children[i].pid == (DWORD)pid) return &g_children[i];
++    }
++    return NULL;
++}
++
++int __cdecl bb_spawn(int port) {
++    wchar_t exe[32768];
++    unsigned char boot[BB_BOOTSTRAP_SIZE];
++    SECURITY_ATTRIBUTES sa;
++    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
++    STARTUPINFOEXW si;
++    PROCESS_INFORMATION pi;
++    SIZE_T attr_size = 0;
++    HANDLE hRead = NULL;
++    HANDLE hWrite = NULL;
++    HANDLE job = NULL;
++    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
++    wchar_t *env = NULL;
++    wchar_t *cmd = NULL;
++    int slot = -1;
++    int result = -1;
++
++    if (port <= 0 || port > 65535) return -1;
++
++    for (int i = 0; i < BB_MAX_CHILDREN; i++) {
++        if (!g_children[i].used) {
++            slot = i;
++            break;
++        }
++    }
++    if (slot < 0) return -1;
++
++    DWORD exe_len = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
++    if (exe_len == 0 || exe_len >= (DWORD)(sizeof(exe) / sizeof(exe[0]))) return -1;
++
++    memset(boot, 0, sizeof(boot));
++    unsigned int p = BB_BOOTSTRAP_PORT(port);
++    boot[0] = (unsigned char)(p & 0xFF);
++    boot[1] = (unsigned char)((p >> 8) & 0xFF);
++    boot[2] = (unsigned char)((p >> 16) & 0xFF);
++    boot[3] = (unsigned char)((p >> 24) & 0xFF);
++    if (BCryptGenRandom(NULL, boot + 4, BB_SECRET_SIZE, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
++        bb_wipe(boot, sizeof(boot));
++        return -1;
++    }
++
++    env = bb_build_child_env();
++    if (!env) goto done;
++
++    cmd = (wchar_t *)malloc((exe_len * 2 + 64) * sizeof(wchar_t));
++    if (!cmd) goto done;
++    size_t clen = bb_quote_arg(cmd, exe);
++    wcscpy(cmd + clen, L" __cdp-page");
++
++    ZeroMemory(&sa, sizeof(sa));
++    sa.nLength = sizeof(sa);
++    sa.bInheritHandle = TRUE;
++    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) goto done;
++    if (!SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) goto done;
++    if (!SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0)) goto done;
++
++    job = CreateJobObjectW(NULL, NULL);
++    if (!job) goto done;
++    ZeroMemory(&limits, sizeof(limits));
++    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto done;
++
++    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
++    if (attr_size == 0) goto done;
++    attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_size);
++    if (!attrs) goto done;
++    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size)) {
++        HeapFree(GetProcessHeap(), 0, attrs);
++        attrs = NULL;
++        goto done;
++    }
++    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &hRead, sizeof(HANDLE), NULL, NULL)) goto done;
++
++    ZeroMemory(&si, sizeof(si));
++    si.StartupInfo.cb = sizeof(si);
++    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++    si.StartupInfo.hStdInput = hRead;
++    si.StartupInfo.hStdOutput = NULL;
++    si.StartupInfo.hStdError = NULL;
++    si.lpAttributeList = attrs;
++
++    ZeroMemory(&pi, sizeof(pi));
++    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE,
++            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
++            env, NULL, &si.StartupInfo, &pi)) {
++        goto done;
++    }
++
++    // Parent keeps no reader once the child exists.
++    CloseHandle(hRead);
++    hRead = NULL;
++
++    if (!AssignProcessToJobObject(job, pi.hProcess)) {
++        TerminateProcess(pi.hProcess, 1);
++        WaitForSingleObject(pi.hProcess, 3000);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++        goto done;
++    }
++
++    DWORD total = 0;
++    while (total < (DWORD)sizeof(boot)) {
++        DWORD written = 0;
++        if (!WriteFile(hWrite, boot + total, (DWORD)sizeof(boot) - total, &written, NULL) || written == 0) {
++            TerminateProcess(pi.hProcess, 1);
++            WaitForSingleObject(pi.hProcess, 3000);
++            CloseHandle(pi.hThread);
++            CloseHandle(pi.hProcess);
++            goto done;
++        }
++        total += written;
++    }
++    CloseHandle(hWrite);
++    hWrite = NULL;
++
++    if (ResumeThread(pi.hThread) == (DWORD)-1) {
++        TerminateProcess(pi.hProcess, 1);
++        WaitForSingleObject(pi.hProcess, 3000);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++        goto done;
++    }
++    CloseHandle(pi.hThread);
++
++    g_children[slot].used = 1;
++    g_children[slot].pid = pi.dwProcessId;
++    g_children[slot].process = pi.hProcess;
++    g_children[slot].job = job;
++    g_children[slot].port = port;
++    memcpy(g_children[slot].secret, boot + 4, BB_SECRET_SIZE);
++    job = NULL;
++    result = (int)pi.dwProcessId;
++
++done:
++    if (attrs) {
++        DeleteProcThreadAttributeList(attrs);
++        HeapFree(GetProcessHeap(), 0, attrs);
++    }
++    if (hRead) CloseHandle(hRead);
++    if (hWrite) CloseHandle(hWrite);
++    if (job) CloseHandle(job);
++    free(env);
++    free(cmd);
++    bb_wipe(boot, sizeof(boot));
++    return result;
++}
++
++// Reads exactly `size` bytes from inherited stdin (a pipe) with a bounded wait.
++static int bb_read_bootstrap(unsigned char *buf, size_t size) {
++    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
++    if (in == NULL || in == INVALID_HANDLE_VALUE) return 0;
++    if (GetFileType(in) != FILE_TYPE_PIPE) return 0;
++
++    uint64_t deadline = GetTickCount64() + BB_IO_TIMEOUT_MS;
++    size_t got = 0;
++    while (got < size) {
++        DWORD avail = 0;
++        if (!PeekNamedPipe(in, NULL, 0, NULL, &avail, NULL)) return 0;
++        if (avail == 0) {
++            if (GetTickCount64() >= deadline) return 0;
++            Sleep(2);
++            continue;
++        }
++        DWORD want = (DWORD)(size - got);
++        if (avail < want) want = avail;
++        DWORD read = 0;
++        if (!ReadFile(in, buf + got, want, &read, NULL) || read == 0) return 0;
++        got += read;
++    }
++    return 1;
++}
++
++int __cdecl bb_child_port(void) {
++    if (g_child_ready) return g_child_port;
++
++    unsigned char buf[BB_BOOTSTRAP_SIZE];
++    memset(buf, 0, sizeof(buf));
++    if (!bb_read_bootstrap(buf, sizeof(buf))) {
++        bb_wipe(buf, sizeof(buf));
++        return -1;
++    }
++
++    unsigned int port = (unsigned int)buf[0]
++        | ((unsigned int)buf[1] << 8)
++        | ((unsigned int)buf[2] << 16)
++        | ((unsigned int)buf[3] << 24);
++    if (port == 0 || port > 65535) {
++        bb_wipe(buf, sizeof(buf));
++        return -1;
++    }
++
++    memcpy(g_child_secret, buf + 4, BB_SECRET_SIZE);
++    g_child_port = (int)port;
++    g_child_ready = 1;
++    bb_wipe(buf, sizeof(buf));
++    return g_child_port;
++}
++
++int __cdecl bb_hello(uint64_t native_socket) {
++    if (!g_child_ready) return 0;
++    SOCKET s = (SOCKET)(uintptr_t)native_socket;
++    if (s == INVALID_SOCKET) return 0;
++
++    DWORD timeout = BB_IO_TIMEOUT_MS;
++    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
++
++    uint64_t deadline = GetTickCount64() + BB_IO_TIMEOUT_MS;
++    size_t sent = 0;
++    while (sent < BB_SECRET_SIZE) {
++        int n = send(s, (const char *)(g_child_secret + sent), (int)(BB_SECRET_SIZE - sent), 0);
++        if (n > 0) {
++            sent += (size_t)n;
++            continue;
++        }
++        if (n == 0) return 0;
++        int err = WSAGetLastError();
++        if (err == WSAEINTR) continue;
++        if (err == WSAEWOULDBLOCK) {
++            uint64_t now = GetTickCount64();
++            if (now >= deadline) return 0;
++            uint64_t rem = deadline - now;
++            fd_set wfds;
++            FD_ZERO(&wfds);
++            FD_SET(s, &wfds);
++            struct timeval tv;
++            tv.tv_sec = (long)(rem / 1000);
++            tv.tv_usec = (long)((rem % 1000) * 1000);
++            int r = select(0, NULL, &wfds, NULL, &tv);
++            if (r <= 0) {
++                if (r == SOCKET_ERROR && WSAGetLastError() == WSAEINTR) continue;
++                return 0;
++            }
++            continue;
++        }
++        return 0;
++    }
++    return 1;
++}
++
++int __cdecl bb_verify(int pid, uint64_t native_socket) {
++    Child *child = bb_find_child(pid);
++    if (!child) return 0;
++    SOCKET s = (SOCKET)(uintptr_t)native_socket;
++    if (s == INVALID_SOCKET) return 0;
++
++    unsigned char buf[BB_SECRET_SIZE];
++    size_t got = 0;
++    uint64_t deadline = GetTickCount64() + BB_IO_TIMEOUT_MS;
++    while (got < BB_SECRET_SIZE) {
++        uint64_t now = GetTickCount64();
++        if (now >= deadline) return 0;
++        uint64_t rem = deadline - now;
++        if (rem > BB_IO_TIMEOUT_MS) rem = BB_IO_TIMEOUT_MS;
++
++        fd_set rfds;
++        FD_ZERO(&rfds);
++        FD_SET(s, &rfds);
++        struct timeval tv;
++        tv.tv_sec = (long)(rem / 1000);
++        tv.tv_usec = (long)((rem % 1000) * 1000);
++
++        int r = select(0, &rfds, NULL, NULL, &tv);
++        if (r == 0) return 0;
++        if (r == SOCKET_ERROR) {
++            int err = WSAGetLastError();
++            if (err == WSAEINTR) continue;
++            return 0;
++        }
++        if (!FD_ISSET(s, &rfds)) continue;
++
++        int n = recv(s, (char *)(buf + got), (int)(BB_SECRET_SIZE - got), 0);
++        if (n > 0) {
++            got += (size_t)n;
++            continue;
++        }
++        if (n == 0) return 0;
++        int err = WSAGetLastError();
++        if (err == WSAEWOULDBLOCK || err == WSAEINTR) continue;
++        return 0;
++    }
++
++    unsigned char diff = 0;
++    for (size_t i = 0; i < BB_SECRET_SIZE; i++) diff |= (unsigned char)(buf[i] ^ child->secret[i]);
++    bb_wipe(buf, sizeof(buf));
++    return diff == 0 ? 1 : 0;
++}
++
++int __cdecl bb_kill(int pid) {
++    Child *child = bb_find_child(pid);
++    if (!child) return -1;
++    if (WaitForSingleObject(child->process, 0) == WAIT_OBJECT_0) return 0;
++
++    int aborted = 0;
++    if (child->job && TerminateJobObject(child->job, 1)) aborted = 1;
++    if (!aborted && TerminateProcess(child->process, 1)) aborted = 1;
++    if (!aborted) {
++        DWORD err = GetLastError();
++        if (err == ERROR_ACCESS_DENIED && WaitForSingleObject(child->process, 0) == WAIT_OBJECT_0) aborted = 1;
++    }
++    if (!aborted) return -1;
++
++    // The front loop reaps asynchronously; keep serving other clients.
++    return 0;
++}
++
++int __cdecl bb_wait(int pid, int nowait) {
++    Child *child = bb_find_child(pid);
++    if (!child) return -1;
++
++    DWORD r = WaitForSingleObject(child->process, nowait ? 0 : BB_IO_TIMEOUT_MS);
++    if (r == WAIT_TIMEOUT && nowait) return 0;
++    if (r != WAIT_OBJECT_0) {
++        // Do not leave broken handles behind.
++        CloseHandle(child->process);
++        if (child->job) CloseHandle(child->job);
++        bb_wipe(child, sizeof(*child));
++        return -1;
++    }
++
++    CloseHandle(child->process);
++    if (child->job) CloseHandle(child->job);
++    bb_wipe(child, sizeof(*child));
++    return pid;
++}
+diff --git a/packaging/windows/cdp_socket.c b/packaging/windows/cdp_socket.c
+new file mode 100644
+index 0000000..f93925f
+--- /dev/null
++++ b/packaging/windows/cdp_socket.c
+@@ -0,0 +1,158 @@
++// Winsock adapter for the loopback CDP channel.
++//
++// Blood's std.sys.Net owns the sockets: it creates them, registers the native
++// handle here against a Blood descriptor, and closes them after bb_forget.
++// This file never closes a socket. It only translates descriptor operations
++// into nonblocking Winsock calls with WSAPoll-based waiting.
++//
++// Descriptors are in [1, 65535]. Descriptor 0 in the page worker is an alias
++// for the actual descriptor installed with bb_set_page, for send/recv/shutdown.
++//
++// Return conventions:
++//   transfer calls: >= 0 bytes transferred, 0 for EOF (recv), -1 on a fatal
++//   transfer error, -2 for would-block when flags has MSG_DONTWAIT (0x40),
++//   otherwise the call waits in WSAPoll and retries on would-block.
++//   control calls: 0 on success, -1 on failure.
++#define _WIN32_WINNT 0x0601
++#define WIN32_LEAN_AND_MEAN
++#include <winsock2.h>
++#include <windows.h>
++#include <stdint.h>
++#include <limits.h>
++
++#define BB_MAX_FD 65535
++#define BB_DONTWAIT 0x40
++#define BB_INVALID -1
++#define BB_WOULD_BLOCK -2
++
++static SRWLOCK g_lock = SRWLOCK_INIT;
++static SOCKET g_table[BB_MAX_FD + 1];
++static unsigned char g_used[BB_MAX_FD + 1];
++static int g_page_fd = -1;
++
++// Resolve a Blood descriptor to a SOCKET. Returns INVALID_SOCKET if unbound.
++static SOCKET bb_lookup(int fd) {
++    SOCKET s = INVALID_SOCKET;
++    if (fd < 0 || fd > BB_MAX_FD) return INVALID_SOCKET;
++    AcquireSRWLockShared(&g_lock);
++    if (fd == 0) fd = g_page_fd;
++    if (fd >= 1 && fd <= BB_MAX_FD && g_used[fd]) s = g_table[fd];
++    ReleaseSRWLockShared(&g_lock);
++    return s;
++}
++
++// Bind a Blood descriptor to a Winsock SOCKET and make it nonblocking with
++// TCP_NODELAY set.
++int __cdecl bb_register(int fd, uint64_t socket) {
++    SOCKET s = (SOCKET)(uintptr_t)socket;
++    if (fd < 1 || fd > BB_MAX_FD) return -1;
++    if (s == INVALID_SOCKET || s == 0) return -1;
++    u_long nonblocking = 1;
++    if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) return -1;
++    int nodelay = 1;
++    if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof(nodelay)) != 0) {
++        return -1;
++    }
++    AcquireSRWLockExclusive(&g_lock);
++    g_table[fd] = s;
++    g_used[fd] = 1;
++    ReleaseSRWLockExclusive(&g_lock);
++    return 0;
++}
++
++// Unbind a Blood descriptor. The socket itself is left open for
++// std.sys.Net to close.
++int __cdecl bb_forget(int fd) {
++    if (fd < 1 || fd > BB_MAX_FD) return -1;
++    AcquireSRWLockExclusive(&g_lock);
++    g_table[fd] = INVALID_SOCKET;
++    g_used[fd] = 0;
++    ReleaseSRWLockExclusive(&g_lock);
++    return 0;
++}
++
++// Set the descriptor that fd 0 aliases in the page worker; -1 clears it.
++int __cdecl bb_set_page(int fd) {
++    if (fd != -1 && (fd < 1 || fd > BB_MAX_FD)) return -1;
++    AcquireSRWLockExclusive(&g_lock);
++    g_page_fd = fd;
++    ReleaseSRWLockExclusive(&g_lock);
++    return 0;
++}
++
++// Current page worker descriptor, or -1 if none is set.
++int __cdecl bb_page_fd(void) {
++    int fd;
++    AcquireSRWLockShared(&g_lock);
++    fd = g_page_fd;
++    ReleaseSRWLockShared(&g_lock);
++    return fd;
++}
++
++// Shut down both directions of a connected socket so the peer wakes up.
++int __cdecl bb_shutdown(int fd) {
++    SOCKET s = bb_lookup(fd);
++    if (s == INVALID_SOCKET) return -1;
++    if (shutdown(s, SD_BOTH) != 0) return -1;
++    return 0;
++}
++
++int64_t __cdecl bb_send(int fd, const void *data, uint64_t len, int flags) {
++    SOCKET s = bb_lookup(fd);
++    if (s == INVALID_SOCKET) return BB_INVALID;
++    if (len == 0) return 0;
++    if (!data) return BB_INVALID;
++    int chunk = len > (uint64_t)INT_MAX ? INT_MAX : (int)len;
++    int nonblocking = (flags & BB_DONTWAIT) != 0;
++    for (;;) {
++        int n = send(s, (const char *)data, chunk, 0);
++        if (n >= 0) return (int64_t)n;
++        int err = WSAGetLastError();
++        if (err == WSAEWOULDBLOCK) {
++            if (nonblocking) return BB_WOULD_BLOCK;
++            WSAPOLLFD pfd;
++            pfd.fd = s;
++            pfd.events = POLLWRNORM;
++            pfd.revents = 0;
++            int r = WSAPoll(&pfd, 1, -1);
++            if (r == SOCKET_ERROR) {
++                if (WSAGetLastError() == WSAEINTR) continue;
++                return BB_INVALID;
++            }
++            if (r > 0 && (pfd.revents & POLLNVAL)) return BB_INVALID;
++            continue;
++        }
++        if (err == WSAEINTR) continue;
++        return BB_INVALID;
++    }
++}
++
++int64_t __cdecl bb_recv(int fd, void *data, uint64_t len, int flags) {
++    SOCKET s = bb_lookup(fd);
++    if (s == INVALID_SOCKET) return BB_INVALID;
++    if (len == 0) return 0;
++    if (!data) return BB_INVALID;
++    int chunk = len > (uint64_t)INT_MAX ? INT_MAX : (int)len;
++    int nonblocking = (flags & BB_DONTWAIT) != 0;
++    for (;;) {
++        int n = recv(s, (char *)data, chunk, 0);
++        if (n >= 0) return (int64_t)n;
++        int err = WSAGetLastError();
++        if (err == WSAEWOULDBLOCK) {
++            if (nonblocking) return BB_WOULD_BLOCK;
++            WSAPOLLFD pfd;
++            pfd.fd = s;
++            pfd.events = POLLRDNORM;
++            pfd.revents = 0;
++            int r = WSAPoll(&pfd, 1, -1);
++            if (r == SOCKET_ERROR) {
++                if (WSAGetLastError() == WSAEINTR) continue;
++                return BB_INVALID;
++            }
++            if (r > 0 && (pfd.revents & POLLNVAL)) return BB_INVALID;
++            continue;
++        }
++        if (err == WSAEINTR) continue;
++        return BB_INVALID;
++    }
++}
+diff --git a/pkg/app/cdp_cli.blood b/pkg/app/cdp_cli.blood
+index fd7d3af..edb1724 100644
+--- a/pkg/app/cdp_cli.blood
++++ b/pkg/app/cdp_cli.blood
+@@ -150,6 +150,10 @@ priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
+     }
+     c.bidi = !serve && (c.port_given || !c.pipe)
+     let local = c.host.starts_with("127.") || c.host == "::1"
++    if std.os.target() is .Windows {
++        if !local || c.pipe { fail bad("Windows CDP requires a loopback TCP listener") }
++        c.process_per_page = true
++    }
+     if c.token == "" && !local { fail bad("--host ${c.host} is reachable from other machines: set --token or BLOOD_BROWSER_TOKEN") }
+     for b in octets(c.token) { if b < 33 || b > 126 { fail bad("the token must be printable ASCII without spaces") } }
+     // Whoever needs a token may be on another machine, and has no business in the files of this one.
+diff --git a/pkg/app/cdp_cycle.blood b/pkg/app/cdp_cycle.blood
+index fced0c7..2730035 100644
+--- a/pkg/app/cdp_cycle.blood
++++ b/pkg/app/cdp_cycle.blood
+@@ -31,7 +31,7 @@ priv linear struct Line {
+     buf: std.bytes.Bytes
+ }
+ 
+-priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
++priv fn Line.open() -> Line needs { std.sys.Poll, Sys } fails { std.sys.IoError } {
+     let poller = std.sys.Poll.open()?
+     match move (try line_bell(mut poller)) {
+         .Ok(bell) => Line { poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.zeroed(16384) }
+@@ -39,8 +39,9 @@ priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
+     }
+ }
+ 
+-priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll } fails { std.sys.IoError } {
+-    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
++priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll, Sys } fails { std.sys.IoError } {
++    let fd = if std.os.target() is .Windows { Sys.win_page_fd() } else { 0 }
++    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
+     net.Bell.new(poller.waker(std.sys.Token { raw: LINE_BELL })?)
+ }
+ 
+@@ -59,7 +60,7 @@ priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec
+     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
+     // One read takes what a client sends at once. Only a long command is worth asking again.
+     loop {
+-        let got = Sys.recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
++        let got = wire_recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
+             std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+         }
+         if got <= 0 { wire.push([]); return }
+@@ -156,7 +157,7 @@ priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs {
+     let size: u64 = 0
+     loop {
+         if at == size {
+-            let got = Sys.read(0, mut buf.slice_mut(0, 16384)) catch {
++            let got = wire_recv(0, mut buf.slice_mut(0, 16384), 0) catch {
+                 std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 }
+             }
+             if got == -2 { continue }
+@@ -280,6 +281,7 @@ priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, m
+ /// Baseline includes stdin and any inherited descriptors. Listing it opens
+ /// the directory temporarily on each check, so compare like with like.
+ priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
++    if std.os.target() is .Windows { return [] }
+     let dir = if std.os.target() is .Linux { "/proc/self/fd" } else { "/dev/fd" }
+     let list = std.sys.Fs.list(dir) ?? return []
+     let names: Vec<str> = []
+@@ -338,7 +340,8 @@ priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>
+         // A window can close itself before a retirement request. Deliver
+         // its final close notice before shutting down the reader socket.
+         std.tasks.Task.join_ok(move w)
+-        let _ = Sys.shutdown(0, 2)
++        if std.os.target() is .Windows { let _ = Sys.win_shutdown(0) }
++        else { let _ = Sys.shutdown(0, 2) }
+         std.tasks.Task.join_ok(move r)
+         std.tasks.Task.join_ok(move net_task)
+     }
+diff --git a/pkg/app/cdp_front.blood b/pkg/app/cdp_front.blood
+index b2bf821..a62d2b4 100644
+--- a/pkg/app/cdp_front.blood
++++ b/pkg/app/cdp_front.blood
+@@ -283,7 +283,7 @@ priv fn queue_message(mut p: Peer, text: [u8]) {
+ 
+ /// `write` on descriptors of any kind. -1 when it would block, -2 when it's broken.
+ priv fn put(fd: i32, bytes: [u8], pipe: bool) -> i64 needs { Sys } {
+-    try { if pipe { Sys.write(fd, bytes)? } else { Sys.send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } } catch {
++    try { if pipe { Sys.write(fd, bytes)? } else { wire_send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } } catch {
+         std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+     }
+ }
+@@ -323,7 +323,7 @@ priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.s
+     let pipe = f.peers[i].pipe
+     driver_disconnect(mut f, i)
+     std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+-    let _ = Sys.close(fd)
++    wire_close(fd)
+     f.peers[i] = new_peer(-1, 0)
+     for s in 1..f.sessions.len() {
+         if f.sessions[s].live && f.sessions[s].peer == i { end_session(mut f, s.to_u32(), false) }
+@@ -500,7 +500,7 @@ priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.
+         for _k in 0..16 {
+             let fd = f.peers[i].fd
+             let pipe = f.peers[i].pipe
+-            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { Sys.recv(fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } } catch {
++            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { wire_recv(fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } } catch {
+                 std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+             }
+             if n < 0 { break }
+@@ -582,10 +582,12 @@ priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host,
+     }
+     let prepared: Option<(i32, i32)> = if std.os.target() is .Linux { prepared_page(mut f, tag) } else { .None }
+     let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
+-    let (pid, fd) = prepared ?? spawn_page("", ["blood-browser", mode], f.env)?
++    let (pid, fd) = if std.os.target() is .Windows { windows_spawn_page()? } else { prepared ?? spawn_page("", ["blood-browser", mode], f.env)? }
+     f.targets[t].pid = pid
+     f.targets[t].fd = fd
+-    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
++    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
++        std.sys.IoError { .. } => { stop_page(mut f, t); fail std.os.Errno { code: std.os.EAGAIN } }
++    }
+ }
+ 
+ /// The target whose process shows `t`.
+@@ -662,7 +664,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
+     if !(ev.readable || ev.hangup || ev.error) { return }
+     let gone = false
+     for _k in 0..16 {
+-        let n: i64 = try { Sys.recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } catch {
++        let n: i64 = try { wire_recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } catch {
+             std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+         }
+         if n < 0 { break }
+@@ -725,7 +727,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.
+ }
+ 
+ /// Stop a page process. The dead are collected in the main loop.
+-priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
++priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, Sys } {
+     if f.targets[t].waiting {
+         f.queue.retain { w => w.t != t }
+         f.targets[t].waiting = false
+@@ -734,7 +736,7 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
+     if fd >= 0 {
+         if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
+         std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+-        let _ = Sys.close(fd)
++        wire_close(fd)
+         f.targets[t].fd = -1
+         if f.targets[t].pid == 0 && f.launcher.fd >= 0 {
+             f.launcher.tx.push_u64_le(f.targets[t].tag & ~TAG_TARGET)
+@@ -742,7 +744,8 @@ priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, S
+         }
+     }
+     if f.targets[t].pid > 0 {
+-        let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9)
++        if std.os.target() is .Windows { let _ = Sys.win_kill(f.targets[t].pid) }
++        else { let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9) }
+         f.dead.push(f.targets[t].pid)
+         f.targets[t].pid = 0
+     }
+@@ -757,12 +760,13 @@ priv const HELLO_NS: u64 = 10_000_000_000
+ priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sys } {
+     for _k in 0..64 {
+         let conn = std.sys.Net.accept_nonblocking(listener) ?? return
++        if std.os.target() is .Windows && !windows_attach(conn) { std.sys.Net.close_quiet(move conn); continue }
+         let fd = std.os.into_raw(move conn)
+         // Leave headroom for short HTTP requests alongside upgraded sockets.
+         if f.cfg.webdriver {
+             let open: u64 = 0
+             for peer in f.peers { if peer.fd >= 0 { open += 1 } }
+-            if open >= f.cfg.max_clients + 32 { let _ = Sys.close(fd); continue }
++            if open >= f.cfg.max_clients + 32 { wire_close(fd); continue }
+         }
+         f.serial += 1
+         let p = new_peer(fd, 0)
+@@ -771,16 +775,16 @@ priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sy
+         let tag = ((f.serial & 0xFFFF_FFFF) << 24) | (i + 16)
+         f.peers[i].tag = tag
+         std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
+-            std.sys.IoError { .. } => { let _ = Sys.close(fd); f.peers[i] = new_peer(-1, 0) }
++            std.sys.IoError { .. } => { wire_close(fd); f.peers[i] = new_peer(-1, 0) }
+         }
+     }
+ }
+ 
+-priv fn reap(mut f: Front) needs { std.sys.ProcSys } {
++priv fn reap(mut f: Front) needs { std.sys.ProcSys, Sys } {
+     let i: u64 = 0
+     while i < f.dead.len() {
+         let st = std.sys.SpawnStatus { value: 0 }
+-        let r = std.sys.ProcSys.wait(f.dead[i], mut st, 1) ?? -1
++        let r = page_wait(f.dead[i], mut st, 1)
+         if r == 0 { i += 1 } else { let _ = try f.dead.swap_remove(i) }
+     }
+ }
+@@ -832,6 +836,11 @@ priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals
+             if (wait ?? std.u64.MAX) > interval { wait = .Some(interval) }
+         }
+         events.clear()
++        // Console control events have no pollable descriptor on Windows.
++        if std.os.target() is .Windows {
++            if std.sys.Signals.try_recv(signals)?.is_some() { flush_owed(mut f); return }
++            if (wait ?? std.u64.MAX) > 100_000_000 { wait = .Some(100_000_000) }
++        }
+         let _ = std.sys.Poll.wait(mut f.poller, mut events, wait)?
+         for e in events {
+             let tag = e.token.raw
+@@ -903,7 +912,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
+         for k in 0..f.dead.len() {
+             let pid = f.dead[k]
+             let st = std.sys.SpawnStatus { value: 0 }
+-            let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
++            let _ = page_wait(pid, mut st, 0)
+         }
+         std.sys.Poll.close(mut f.poller) ?? ()
+     }
+@@ -932,7 +941,7 @@ priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Ho
+         let _ = open_target(mut f, ctx, url, "")
+     }
+     f.starting = false
+-    prime_pool(mut f)
++    if !(std.os.target() is .Windows) { prime_pool(mut f) }
+     if f.cfg.pipe {
+         let fd: i32 = if f.cfg.tool_policy.enabled { 0 } else { 3 }
+         let p = new_peer(fd, 16)
+diff --git a/pkg/app/cdp_pool.blood b/pkg/app/cdp_pool.blood
+index 6c7c9d9..e9349cd 100644
+--- a/pkg/app/cdp_pool.blood
++++ b/pkg/app/cdp_pool.blood
+@@ -19,6 +19,7 @@ priv struct Spare {
+ }
+ 
+ priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
++    if std.os.target() is .Windows { return }
+     let old = f.spares.swap_remove(i) ?? return
+     std.sys.Poll.deregister(mut f.poller, old.fd) ?? ()
+     let _ = std.sys.ProcSys.kill(old.pid, 9)
+@@ -69,7 +70,7 @@ priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
+ /// events racing close) is never forwarded to the next owner.
+ priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
+     if f.spares[i].ready || std.perf.now_ns() >= f.spares[i].until { return false }
+-    let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
++    let n = wire_recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
+         std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+     }
+     let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
+diff --git a/pkg/app/cdp_target.blood b/pkg/app/cdp_target.blood
+index a7594de..3785056 100644
+--- a/pkg/app/cdp_target.blood
++++ b/pkg/app/cdp_target.blood
+@@ -166,12 +166,12 @@ priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys
+     let r: i32 = 0
+     let tries: u64 = 0
+     while f.targets[t].pid > 0 && r == 0 && tries < 50 {
+-        r = std.sys.ProcSys.wait(f.targets[t].pid, mut st, 1) ?? -1
++        r = page_wait(f.targets[t].pid, mut st, 1)
+         if r == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+         tries += 1
+     }
+     if r != 0 { f.targets[t].pid = 0 }
+-    let how = if r > 0 { status_text(st.value) } else { "it closed its pipe" }
++    let how = if std.os.target() is .Windows { "page channel closed" } else if r > 0 { status_text(st.value) } else { "it closed its pipe" }
+     if !f.cfg.tool_policy.enabled { std.sys.Stdio.eprintln("blood-browser: a page process ended unexpectedly, $how: ${origin_for_log(f.targets[t].url)}") }
+     if sole_driver(f, f.targets[t].ctx).is_some() || f.targets[t].addon != "" || f.cfg.tool_policy.enabled { close_target(mut f, t.to_u32()); return }
+     f.targets[t].crashed = true
+diff --git a/pkg/app/cdp_wire.blood b/pkg/app/cdp_wire.blood
+new file mode 100644
+index 0000000..251ade2
+--- /dev/null
++++ b/pkg/app/cdp_wire.blood
+@@ -0,0 +1,74 @@
++namespace app
++
++// Keep Blood's descriptors for Poll and ownership. Only the Windows adapter
++// needs the underlying Winsock handle, and only while the descriptor is live.
++priv fn windows_attach(fd: std.os.Fd) -> bool needs { Sys } {
++    let raw = fd.borrow().raw_fd()
++    (std.os.with_win32_socket(fd.borrow(), { s => Sys.win_register(raw, s) }) ?? -1) == 0
++}
++
++priv fn windows_connect_page() -> std.os.Fd needs { std.sys.Net, Sys } fails { std.sys.IoError } {
++    let port = Sys.win_child_port()
++    if port < 1 { fail std.sys.IoError { kind: .Invalid, path: "page bootstrap" } }
++    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", port.to_u16()) ?? fail std.sys.IoError { kind: .Invalid, path: "page address" }
++    let fd = std.sys.Net.connect(addr, .None)?
++    let sent = std.os.with_win32_socket(fd.borrow(), { s => Sys.win_hello(s) }) ?? 0
++    if sent != 1 || !windows_attach(fd) || Sys.win_set_page(fd.borrow().raw_fd()) != 0 {
++        std.sys.Net.close_quiet(move fd)
++        fail std.sys.IoError { kind: .Invalid, path: "page handshake" }
++    }
++    move fd
++}
++
++priv fn windows_spawn_page() -> (i32, i32) needs { std.sys.Net, std.sys.Clock, Sys } fails { std.os.Errno } {
++    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0) ?? fail std.os.Errno { code: std.os.EINVAL }
++    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 }) ?? fail std.os.Errno { code: std.os.EAGAIN }
++    defer std.sys.Net.close_quiet(move listener)
++    std.sys.Net.set_nonblocking(listener, true) ?? fail std.os.Errno { code: std.os.EAGAIN }
++    let port = std.sys.Net.local_port(listener) ?? fail std.os.Errno { code: std.os.EAGAIN }
++    let pid = Sys.win_spawn(port.to_i32())
++    if pid < 1 { fail std.os.Errno { code: std.os.EAGAIN } }
++    let until = std.perf.now_ns() + 5_000_000_000
++    while std.perf.now_ns() < until {
++        let fd = std.sys.Net.accept_nonblocking(listener) ?? {
++            std.sys.Clock.sleep(std.time.millis(1))
++            continue
++        }
++        let ok = std.os.with_win32_socket(fd.borrow(), { s => Sys.win_verify(pid, s) }) ?? 0
++        if ok == 1 && windows_attach(fd) { return (pid, std.os.into_raw(move fd)) }
++        std.sys.Net.close_quiet(move fd)
++        break
++    }
++    let _ = Sys.win_kill(pid)
++    let _ = Sys.win_wait(pid, 0)
++    fail std.os.Errno { code: std.os.EAGAIN }
++}
++
++priv fn wire_result(n: i64) -> i64 fails { std.os.Errno } {
++    if n == -2 { fail std.os.Errno { code: std.os.EAGAIN } }
++    if n < 0 { fail std.os.Errno { code: std.os.EINVAL } }
++    n
++}
++
++priv fn wire_recv(fd: i32, mut buf: [u8], flags: i32) -> i64 needs { Sys } fails { std.os.Errno } {
++    if std.os.target() is .Windows { return wire_result(Sys.win_recv(fd, mut buf, flags))? }
++    if flags == 0 { return Sys.read(fd, mut buf)? }
++    Sys.recv(fd, mut buf, flags)?
++}
++
++priv fn wire_send(fd: i32, data: [u8], flags: i32) -> i64 needs { Sys } fails { std.os.Errno } {
++    if std.os.target() is .Windows { return wire_result(Sys.win_send(fd, data, flags))? }
++    Sys.send(fd, data, flags)?
++}
++
++priv fn wire_close(fd: i32) needs { std.sys.Net, Sys } {
++    if std.os.target() is .Windows {
++        let _ = Sys.win_forget(fd)
++        std.sys.Net.close_quiet(std.os.from_raw(fd))
++    } else { let _ = Sys.close(fd) }
++}
++
++priv fn page_wait(pid: i32, mut st: std.sys.SpawnStatus, nowait: i32) -> i32 needs { std.sys.ProcSys, Sys } {
++    if std.os.target() is .Windows { return Sys.win_wait(pid, nowait) }
++    std.sys.ProcSys.wait(pid, mut st, nowait) ?? -1
++}
+diff --git a/pkg/app/control_pwa.blood b/pkg/app/control_pwa.blood
+index bff26e9..37c549c 100644
+--- a/pkg/app/control_pwa.blood
++++ b/pkg/app/control_pwa.blood
+@@ -43,7 +43,7 @@ priv fn install_start(mut f:Front,peer:u64,call:i64,params:std.json.Value) needs
+     control(mut f,t,"{\"op\":\"install\",\"url\":${q(url)},\"id\":${q(id)},\"config\":${std.json.encode<CdpPageConfig>(config)}}")
+ }
+ 
+-priv fn install_finish(mut f:Front,t:u64,body:[u8]) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
++priv fn install_finish(mut f:Front,t:u64,body:[u8]) needs { std.sys.Poll, std.sys.Net, std.sys.ProcSys, Sys } {
+     let job = std.mem.replace(mut f.targets[t].install,.None) ?? return
+     stop_page(mut f,t)
+     f.free_targets.push(t.to_u32())
+diff --git a/pkg/app/doctor.blood b/pkg/app/doctor.blood
+index 2c71614..4209e63 100644
+--- a/pkg/app/doctor.blood
++++ b/pkg/app/doctor.blood
+@@ -3,7 +3,7 @@ namespace app
+ priv fn doctor() -> u8 needs { std.sys.Host, Sys } fails { std.sys.IoError } {
+     let (fonts, roots) = net.system_resources()
+     if std.os.target() is .Windows {
+-        std.sys.Stdio.write_out("blood-browser $VERSION\nWindows native CLI: single-process experimental build\nsystem font files: $fonts\ntrusted roots: $roots\n")?
++        std.sys.Stdio.write_out("blood-browser $VERSION\nWindows native CLI: experimental loopback CDP\nsystem font files: $fonts\ntrusted roots: $roots\n")?
+         return 0
+     }
+     let mac = std.os.target() is .MacOs
+diff --git a/pkg/app/main.blood b/pkg/app/main.blood
+index c443248..09c5465 100644
+--- a/pkg/app/main.blood
++++ b/pkg/app/main.blood
+@@ -15,7 +15,11 @@ pub fn main() -> u8 {
+             return worker_main(args)
+         }
+         if args.len() > 0 && args[0] == CDP_PAGE_ARG {
+-            if std.os.target() is .Windows { std.sys.Stdio.eprintln("blood-browser: CDP pages are not available in the experimental Windows build"); return 2 }
++            if std.os.target() is .Windows {
++                let fd = windows_connect_page() ?? return 1
++                defer std.sys.Net.close_quiet(move fd)
++                return cdp_page_main(web.WindowSeed.empty())
++            }
+             return cdp_page_main(web.WindowSeed.empty())
+         }
+         if args.len() > 0 && args[0] == POOL_PAGE_ARG {
+@@ -47,7 +51,13 @@ pub fn main() -> u8 {
+                 return run_batch(b, entered)?
+             }
+             if wants_driver(args) || wants_cdp(args) {
+-                if std.os.target() is .Windows { std.sys.Stdio.eprintln("blood-browser: CDP and WebDriver servers are not available in the experimental Windows build. Use WSL: https://github.com/context-dot-dev/blood-browser/blob/main/docs/WINDOWS.md"); return 2 }
++                if std.os.target() is .Windows {
++                    if wants_driver(args) || args[0] != "serve" || !args.contains("--cdp") {
++                        std.sys.Stdio.eprintln("blood-browser: use serve --cdp --port 9222 on Windows")
++                        return 2
++                    }
++                    return cdp_serve(cdp_config(args, std.sys.Env.var("BLOOD_BROWSER_TOKEN") ?? "")?)?
++                }
+                 if wants_driver(args) { return cdp_serve(driver_config(args, std.sys.Env.var("BLOOD_BROWSER_TOKEN") ?? "")?)? }
+                 return cdp_serve(cdp_config(args, std.sys.Env.var("BLOOD_BROWSER_TOKEN") ?? "")?)?
+             }
+diff --git a/pkg/app/package.blood b/pkg/app/package.blood
+index 1706e17..4ad00de 100644
+--- a/pkg/app/package.blood
++++ b/pkg/app/package.blood
+@@ -4,7 +4,7 @@ Package {
+     version: "0.1.1"
+     entry: "app.main"
+     // The service starts and limits its page processes with system calls `std.sys` doesn't wrap.
+-    ffi: Ffi { symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt"] }
++    ffi: Ffi { symbols: ["bb_*", "blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt"] }
+     deps: [
+         Dep { name: "webgl" }, Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "engine" }, Dep { name: "net" }
+         Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
+diff --git a/pkg/app/worker.blood b/pkg/app/worker.blood
+index e0a2e92..d8b00af 100644
+--- a/pkg/app/worker.blood
++++ b/pkg/app/worker.blood
+@@ -9,6 +9,32 @@ pub const WORKER_ARG: str = "__worker"
+ /// The few system calls the service and its workers need that `std.sys` doesn't offer on plain
+ /// descriptor numbers.
+ pub shareable extern service Sys {
++    @target(os: "windows")
++    fn win_spawn(port: i32) -> i32 = "bb_spawn";
++    @target(os: "windows")
++    fn win_child_port() -> i32 = "bb_child_port";
++    @target(os: "windows")
++    fn win_hello(sock: u64) -> i32 = "bb_hello";
++    @target(os: "windows")
++    fn win_verify(pid: i32, sock: u64) -> i32 = "bb_verify";
++    @target(os: "windows")
++    fn win_kill(pid: i32) -> i32 = "bb_kill";
++    @target(os: "windows")
++    fn win_wait(pid: i32, nowait: i32) -> i32 = "bb_wait";
++    @target(os: "windows")
++    fn win_recv(fd: i32, mut data: [u8], flags: i32) -> i64 = "bb_recv";
++    @target(os: "windows")
++    fn win_send(fd: i32, data: [u8], flags: i32) -> i64 = "bb_send";
++    @target(os: "windows")
++    fn win_register(fd: i32, sock: u64) -> i32 = "bb_register";
++    @target(os: "windows")
++    fn win_forget(fd: i32) -> i32 = "bb_forget";
++    @target(os: "windows")
++    fn win_shutdown(fd: i32) -> i32 = "bb_shutdown";
++    @target(os: "windows")
++    fn win_page_fd() -> i32 = "bb_page_fd";
++    @target(os: "windows")
++    fn win_set_page(fd: i32) -> i32 = "bb_set_page";
+     @target(os: "windows")
+     fn resolve_root(der: [u8]) -> i32 = "blood_windows_chain";
+     @target(os: "linux")
+@@ -77,7 +103,7 @@ const RLIMIT_CORE: i32 = 4
+ priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
+     let at: u64 = 0
+     while at < into.len() {
+-        let n: i64 = try { Sys.read(0, mut into[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
++        let n: i64 = try { wire_recv(0, mut into[at..], 0)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+         if n == -2 { continue }
+         if n <= 0 { return false }
+         at += n.to_u64()
+@@ -88,7 +114,7 @@ priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
+ priv fn write_full(bytes: [u8]) -> bool needs { Sys } {
+     let at: u64 = 0
+     while at < bytes.len() {
+-        let n: i64 = try { Sys.send(0, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
++        let n: i64 = try { wire_send(0, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+         if n == -2 { continue }
+         if n <= 0 { return false }
+         at += n.to_u64()
+@@ -204,6 +230,7 @@ priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,t
+ /// Darwin has no PR_SET_PDEATHSIG: a closed socket ends the worker
+ /// between jobs. RSS enforcement stays in the supervisor on both OSes.
+ priv fn worker_limits(hard: u64) needs { Sys } {
++    if std.os.target() is .Windows { return }
+     let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
+     if std.os.target() is .Linux {
+         // Die with the service even while a script runs, leave no core files with page contents in them,
