@@ -41,14 +41,27 @@ jobs:
           sh "$installer" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Cross-compile the Windows CLI
+        env:
+          BLOOD_THREADS: 4
+          BLOOD_JOBS: 4
+          BLOOD_QUERY_PROFILE: 1
+          JOBS: 4
         run: |
-          bash scripts/build-windows.sh
+          set -o pipefail
+          bash scripts/build-windows.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
           mkdir -p staging
           cp out/*.exe out/revision.txt out/SHA256SUMS-windows-x64 work/source/LICENSE work/source/THIRD-PARTY.md work/source/UNICODE-LICENSE.txt staging/
       - uses: actions/upload-artifact@v4
         with:
           name: windows-cli-candidate
           path: staging/
+          retention-days: 3
+      - name: Keep build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
           retention-days: 3
 
   test:
@@ -85,3 +98,4 @@ jobs:
           $result = & $browser screenshot --html '<p style="font-family:Arial">Windows</p>' --json | ConvertFrom-Json
           if (!$result.base64.StartsWith('iVBORw0KGgo')) { throw 'Expected a Base64 PNG' }
           node tests/windows-cdp.mjs $browser
+          node tests/windows-lifecycle.mjs $browser

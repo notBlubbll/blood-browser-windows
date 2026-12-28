@@ -35,9 +35,12 @@ mkdir "$tmp/src" "$tmp/win-ir"
 git -C "$src" archive "$tree" | tar -xf - -C "$tmp/src"
 cd "$tmp/src"
 
+echo 'Fetching Blood dependencies'
 blood pkg fetch
 export BLOOD_QUERY_V2_COLD=1
-blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$tmp/win-ir"
+echo 'Emitting Windows x64 IR'
+time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$tmp/win-ir"
+echo 'Compiling Windows objects and linking the executable'
 JOBS="${JOBS:-8}" bash packaging/windows/build-x64.sh "$tmp/win-ir" "$tmp/$exe"
 cd "$tmp"
 [[ -s "$exe" ]] || die 'Upstream packaging produced no executable.'

@@ -1,6 +1,7 @@
 // Node 20+. Connect to a running test server, leaving it alive for other clients.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import puppeteer from 'puppeteer-core';
 
@@ -59,9 +60,27 @@ try {
   console.log('Connected to', await browser.version());
   page = await browser.newPage();
   const warmup = await capture(page, '/warmup');
-  const { base64, ...timings } = await capture(page, '/second');
-  assert.ok(warmup.base64 !== base64, 'Second navigation returned the first screenshot');
-  console.log(JSON.stringify(timings));
+  const count = Number(process.env.BB_SAMPLES ?? '1');
+  assert.ok(Number.isInteger(count) && count >= 1 && count <= 1000);
+  const samples = [];
+  for (let i = 0; i < count; i++) {
+    const { base64, ...timings } = await capture(page, '/second');
+    assert.ok(warmup.base64 !== base64, 'Second navigation returned the first screenshot');
+    samples.push(timings);
+    if (!i && process.env.BB_CAPTURE) {
+      await writeFile(`${process.env.BB_CAPTURE}.b64`, base64);
+      await writeFile(`${process.env.BB_CAPTURE}.png`, Buffer.from(base64, 'base64'));
+    }
+  }
+  console.log(JSON.stringify(samples[0]));
+  if (count > 1) {
+    const median = key => {
+      const sorted = samples.map(s => s[key]).sort((a, b) => a - b);
+      return (sorted[Math.floor((count - 1) / 2)] + sorted[Math.floor(count / 2)]) / 2;
+    };
+    console.log(JSON.stringify({ count, medianNavigationMs: median('navigationMs'),
+      medianScreenshotMs: median('screenshotMs'), medianTotalMs: median('totalMs') }));
+  }
 } finally {
   try {
     await page?.close();
