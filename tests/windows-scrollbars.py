@@ -112,7 +112,7 @@ def exercise(hwnd, reports):
 
 OVERLAY = b"""<!doctype html><style>body{margin:0;height:3000px;background:#10805e}</style>
 <script>
-function emit(id) {fetch(`/size?w=${document.documentElement.clientWidth}&h=${scrollY}&dpr=${id}`)}
+function emit(id) {fetch(`/size?w=${document.documentElement.clientWidth}&h=${Math.round(scrollY)}&dpr=${id}`)}
 addEventListener('mousedown',()=>emit(3));
 addEventListener('scroll',()=>emit(2));
 setTimeout(()=>emit(1),450);
@@ -229,6 +229,7 @@ def overlay(hwnd, reports):
     move(w // 2)
     time.sleep(1.1)
     assert not visible(), "Overlay failed to fade after leaving"
+    assert reports.empty(), "Stationary thumb click generated a page event"
     print("PASS: overlay sizing, idle fade, click-through, wheel reveal, capture and leave")
 
 

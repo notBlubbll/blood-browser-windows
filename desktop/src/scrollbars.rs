@@ -559,6 +559,7 @@ impl Bar {
 struct Press {
     id: Id,
     part: Part,
+    thumb_start: Option<f32>,
     grab: f32,
     origin: f32,
     repeat: Instant,
@@ -689,7 +690,12 @@ impl Scrollbars {
                 if let Some(b) = self.bars.iter().find(|b| b.id == press.id) {
                     let cross = xy[(!b.id.vertical) as usize] - b.cross;
                     let slop = 8. * b.thickness.max(17.);
-                    let pos = if cross < -slop || cross >= b.thickness + slop {
+                    // A round trip through thumb geometry can change 24 to
+                    // 23.999992 and dispatch a spurious DOM scroll event.
+                    let pos = if press.thumb_start == Some(b.along(xy))
+                        || cross < -slop
+                        || cross >= b.thickness + slop
+                    {
                         press.origin.min(b.range)
                     } else {
                         b.drag(xy, press.grab)
@@ -716,6 +722,7 @@ impl Scrollbars {
                 return true;
             }
             let (_, len) = b.thumb();
+            let thumb_start = (part == Part::Thumb).then(|| b.along(xy));
             // Preserve the fractional part of the unrounded thumb origin.
             // Otherwise a click without movement can scroll a long document.
             let travel = b.length - b.button() * 2. - len;
@@ -730,6 +737,7 @@ impl Scrollbars {
             self.press = Some(Press {
                 id,
                 part,
+                thumb_start,
                 grab,
                 origin: b.offset,
                 repeat: Instant::now() + INITIAL_DELAY,
@@ -858,6 +866,18 @@ mod tests {
         assert_eq!(v.hit([795., start + len / 2.]), Some(Part::Thumb));
         assert_eq!(v.step(Part::After), 511.);
         assert_eq!(v.step(Part::Back), 0.);
+    }
+
+    #[test]
+    fn stationary_thumb_click_preserves_exact_offset() {
+        let mut s = Scrollbars::default();
+        let mut data = fixture();
+        data["bars"][0]["metrics"] = json!([0, 0, 1120, 674, 1120, 3000, 1120, 674, 0, 24, 15, 0]);
+        s.update(data);
+        assert!(s.pointer(20, [1115., 65.], false));
+        assert!(s.pointer(21, [1115., 65.], false));
+        assert_eq!(s.pending, None);
+        assert_eq!(s.bars[0].offset, 24.);
     }
 
     #[test]
