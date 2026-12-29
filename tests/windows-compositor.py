@@ -26,10 +26,11 @@ html,body{margin:0;background:#101418;overflow-x:hidden}
 <div id="toggle"></div><script>
 const send = (w, h, d) => fetch(`/size?w=${w}&h=${h}&dpr=${d}`);
 requestAnimationFrame(() => setTimeout(() => send(innerWidth, innerHeight, devicePixelRatio), 350));
-let hovered = false, timer, changed = 0;
-addEventListener('mousemove', () => { if (!hovered) { hovered = true; send(0, 1, 3); } });
+let timer, changed = 0;
+addEventListener('mousemove', () => send(0, 1, 3));
 const report = () => { clearTimeout(timer); timer = setTimeout(() => send(0, Math.round(scrollY), 1), 120); };
-addEventListener('scroll', report); addEventListener('wheel', report);
+addEventListener('scroll', report);
+addEventListener('wheel', e => { e.preventDefault(); scrollTo(0, e.deltaY > 0 ? 144 : 0); report(); }, {passive: false});
 const toggle = document.getElementById('toggle');
 toggle.addEventListener('click', () => { changed = changed ? 0 : 1;
   toggle.style.background = changed ? '#2a9d8f' : '#e63946'; send(0, changed + 1, 2); });
@@ -94,16 +95,13 @@ def collect(hwnd, events):
     def post_move(x, y):
         gui.PostMessage(hwnd, wc.WM_MOUSEMOVE, 0, win32api.MAKELONG(round(x), round(y)))
 
-    def wheel(x, y, notches, predicate, what):
+    def wheel(x, y, delta, predicate, what):
         lparam = win32api.MAKELONG(*gui.ClientToScreen(hwnd, (round(x), round(y))))
-        delta = -120 if notches < 0 else 120
         for _ in range(3):
             drain()
             post_move(x, y)
             time.sleep(.05)
-            for _ in range(abs(notches)):
-                gui.PostMessage(hwnd, wc.WM_MOUSEWHEEL, (delta & 0xFFFF) << 16, lparam)
-                time.sleep(.03)
+            gui.PostMessage(hwnd, wc.WM_MOUSEWHEEL, (delta & 0xFFFF) << 16, lparam)
             try: return wait(predicate, what, timeout=4)
             except RuntimeError: pass
         raise RuntimeError(f"Timed out waiting for {what}")
@@ -126,7 +124,7 @@ def collect(hwnd, events):
     print(f"  viewport {inner_w}x{inner_h} CSS, dpr {dpr:.4f}, page {width}x{height} at y={top}, scale {scale:.4f}")
     x, y = client_w // 2, top + height // 2
     shots = {"initial": settle(hwnd, top, width, height, "initial")}
-    wheel(x, y, -6, lambda e: e[3] == 1 and e[2] > 50, "wheel down scroll")
+    wheel(x, y, -120, lambda e: e[3] == 1 and e[2] == 144, "wheel down scroll")
     time.sleep(.5)
     shots["scrolled"] = settle(hwnd, top, width, height, "scrolled", shots["initial"])
     drain()
@@ -139,7 +137,7 @@ def collect(hwnd, events):
     wait(lambda e: e[3] == 2 and e[2] == 2, "click color change")
     time.sleep(.5)
     shots["changed"] = settle(hwnd, top, width, height, "changed", shots["scrolled"])
-    wheel(x, y, 10, lambda e: e[3] == 1 and e[2] == 0, "wheel up to top")
+    wheel(x, y, 120, lambda e: e[3] == 1 and e[2] == 0, "wheel up to top")
     time.sleep(.5)
     shots["reverse"] = settle(hwnd, top, width, height, "reverse", shots["changed"])
     return shots
