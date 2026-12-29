@@ -1,0 +1,228 @@
+namespace blood_desktop
+
+// Tab throbber for Blood UI. Reference: docs/chromium-loading.md (Chromium
+// 159.0.8154.113 at d5259508ce2741a8a95a777bc5322901f84ffbf2).
+//
+// Both phases use the same spinner, as in TabIcon:
+// * chrome/browser/ui/views/tabs/tab/tab_icon.cc
+//   - kLoadingAnimationStrokeWidthDp = 2
+//   - TabIcon::PaintLoadingAnimation calls
+//     gfx::PaintThrobberSpinningWithSweepEasedIn(canvas, bounds,
+//     spinning_color, current_time - loading_animation_start_time_,
+//     kLoadingAnimationStrokeWidthDp).
+//   - MaybePaintFavicon() hides the default favicon for both states and never
+//     paints the favicon while kWaiting; a non-default favicon is painted under
+//     the throbber while kLoading (docs/chromium-loading.md sections 2.2, 4.1).
+// * ui/gfx/paint_throbber.cc
+//   - PaintThrobberSpinningWithSweepEasedIn =
+//     CalculateThrobberSpinningState(elapsed_time, sweep_keyframe_offset = 1)
+//   - kMaxArcSize = 270 degrees
+//   - kArcTime = base::Seconds(2.0 / 3.0); base::TimeDelta stores 666666 us
+//   - kRotationTime = base::Milliseconds(1568)
+//   - start = 270 + ClampRound(elapsed / kRotationTime * 360)
+//   - elapsed_ratio = elapsed / kArcTime + 1
+//   - sweep = 270 * Tween::FAST_OUT_SLOW_IN(elapsed_ratio - sweep_frame)
+//   - subtract 270 on even sweep frames; clamp |sweep| to at least 5 degrees;
+//     start += ((sweep_frame / 2) % 4) * 270
+//   - Tween::FAST_OUT_SLOW_IN = gfx::CubicBezier(0.4, 0.0, 0.2, 1.0)
+//   - PaintArc: inset = SkScalarCeilToInt(stroke_width / 2) = 1; the 16x16 DIP
+//     bounds inset to a 14 DIP circle at center (8, 8), radius 7 DIP; round
+//     cap, 2 DIP stroke, antialiased.
+// * ui/gfx/favicon_size.h: kFaviconSize = 16
+//
+// Theme color: there is no color parameter. Blood UI opens with
+// ui.tokens.Theme.Dark and paints the Spicy Red 1.2.0 palette directly in
+// main.blood (tab strip / active tab #6f161c, frame / inactive strip #570f13,
+// tab text #ffffff). icons.blood paints every symbol with #ffffff, so the
+// throbber uses that same white foreground. Chromium's default
+// non-custom-theme dark accent (#A8C7FA, docs/chromium-loading.md section 2.3)
+// is not used: Blood UI does not run Chromium's color provider, its tab strip
+// is Spicy Red, and white contrasts with both #6f161c and #570f13.
+//
+// phase layout: low two bits 1 = waiting, 2 = loading; elapsed milliseconds
+// are phase >> 2. Both phases paint the identical spinner. Other low-bit values
+// draw nothing while keeping the 16x16 favicon slot.
+
+priv const ICON_SIZE: f32 = 16.0
+// kFaviconSize 16, kLoadingAnimationStrokeWidthDp 2:
+// inset = ceil(2 / 2) = 1, radius = (16 - 2 * 1) / 2 = 7.
+priv const ARC_STROKE: f32 = 2.0
+priv const ARC_RADIUS: f32 = 7.0
+priv const ARC_CENTER: f32 = 8.0
+priv const MAX_ARC_DEG: f64 = 270.0
+// base::Seconds(2.0 / 3.0) truncates to 666666 microseconds in base::TimeDelta.
+priv const ARC_TIME_US: f64 = 666666.0
+// base::Milliseconds(1568).
+priv const ROTATION_TIME_MS: f64 = 1568.0
+priv const MIN_SWEEP_DEG: f64 = 5.0
+priv const DEG_TO_RAD: f64 = 0.017453292519943295
+
+// Same white ink as icons.blood's symbols on the Spicy Red tab strip.
+priv const THROB_COLOR: u32 = 0xffffff
+
+priv fn abs64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+// gfx::CubicBezier(0.4, 0.0, 0.2, 1.0)::SampleCurveX.
+priv fn ease_x(t: f64) -> f64 {
+    ((1.6 * t - 1.8) * t + 1.2) * t
+}
+
+// gfx::CubicBezier(0.4, 0.0, 0.2, 1.0)::SampleCurveY.
+priv fn ease_y(t: f64) -> f64 {
+    ((-2.0 * t + 3.0) * t) * t
+}
+
+// gfx::CubicBezier(0.4, 0.0, 0.2, 1.0)::SampleCurveDerivativeX.
+priv fn ease_dx(t: f64) -> f64 {
+    (4.8 * t - 3.6) * t + 1.2
+}
+
+// gfx::Tween::CalculateValue(FAST_OUT_SLOW_IN, x), matching Chromium's
+// CubicBezier::Solve: 11-sample spline guess, up to 4 Newton steps, then
+// bisection, with kBezierEpsilon = 1e-7.
+priv fn fast_out_slow_in(x: f64) -> f64 {
+    let u: f64 = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    let t2: f64 = u
+    for i in 1u64..11u64 {
+        let hi: f64 = i.to_f64() * 0.1
+        let sx: f64 = ease_x(hi)
+        if u <= sx {
+            let lo: f64 = hi - 0.1
+            let prev: f64 = ease_x(lo)
+            let span: f64 = sx - prev
+            t0 = lo
+            t1 = hi
+            t2 = if span > 0.0 { lo + 0.1 * (u - prev) / span } else { hi }
+            break
+        }
+    }
+    let x2: f64 = 0.0
+    for _ in 0u64..4u64 {
+        x2 = ease_x(t2) - u
+        if abs64(x2) < 1e-7 { return ease_y(t2) }
+        let d2: f64 = ease_dx(t2)
+        if abs64(d2) < 1e-7 { break }
+        t2 = t2 - x2 / d2
+    }
+    if abs64(x2) < 1e-7 { return ease_y(t2) }
+    while t0 < t1 {
+        let sx: f64 = ease_x(t2)
+        if abs64(sx - u) < 1e-7 { return ease_y(t2) }
+        if u > sx { t0 = t2 } else { t1 = t2 }
+        t2 = (t1 + t0) * 0.5
+    }
+    ease_y(t2)
+}
+
+// PaintThrobberSpinningWithSweepEasedIn: CalculateThrobberSpinningState(
+// elapsed_time, sweep_keyframe_offset = 1).
+priv fn spin_angles(elapsed_ms: u64) -> (f32, f32) {
+    // base::ClampRound<int64_t>(elapsed_time / kRotationTime * 360):
+    // std::round for non-negative values is floor(x + 0.5).
+    let rotation: i64 = std.f64.floor(elapsed_ms.to_f64() * 360.0 / ROTATION_TIME_MS + 0.5).to_i64()
+    let start_i: i64 = 270i64 + rotation
+    let elapsed_ratio: f64 = elapsed_ms.to_f64() * 1000.0 / ARC_TIME_US + 1.0
+    let sweep_frame: i64 = std.f64.floor(elapsed_ratio).to_i64()
+    let arc_progress: f64 = elapsed_ratio - sweep_frame.to_f64()
+    let sweep: f64 = MAX_ARC_DEG * fast_out_slow_in(arc_progress)
+    if sweep_frame % 2i64 == 0i64 { sweep = sweep - MAX_ARC_DEG }
+    let start: i64 = start_i
+    if sweep >= 0.0 && sweep < MIN_SWEEP_DEG {
+        start = (start.to_f64() - (MIN_SWEEP_DEG - sweep)).to_i64()
+        sweep = MIN_SWEEP_DEG
+    } else if sweep <= 0.0 && sweep > -MIN_SWEEP_DEG {
+        start = (start.to_f64() + (-MIN_SWEEP_DEG - sweep)).to_i64()
+        sweep = -MIN_SWEEP_DEG
+    }
+    let rot_keyframe: i64 = (sweep_frame / 2i64) % 4i64
+    start = start + rot_keyframe * 270i64
+    (start.to_f32(), sweep.to_f32())
+}
+
+priv fn paint_arc(mut c: ui.canvas.Ctx, start_deg: f32, sweep_deg: f32, color: u32) {
+    if sweep_deg == 0.0 { return }
+    let a0: f32 = (start_deg.to_f64() * DEG_TO_RAD).to_f32()
+    let a1: f32 = ((start_deg.to_f64() + sweep_deg.to_f64()) * DEG_TO_RAD).to_f32()
+    let style = ui.canvas.StrokeStyle {
+        width: ARC_STROKE
+        ink: ui.Color.from_rgb(color, 1.0)
+        caps: ui.CAP_ROUND
+    }
+    c.arc(ui.canvas.Pt.new(ARC_CENTER, ARC_CENTER), ARC_RADIUS, a0, a1, style)
+}
+
+// Reusable 16x16 tab throbber in the favicon slot (key "site").
+// phase low two bits: 1 = waiting, 2 = loading; elapsed ms = phase >> 2.
+fn loading_icon(mut v: ui.View<Msg>, phase: u64) {
+    let kind: u64 = phase & 3u64
+    let elapsed_ms: u64 = phase >> 2
+    let active: bool = kind == 1u64 || kind == 2u64
+    let angles: (f32, f32) = if active { spin_angles(elapsed_ms) } else { (0.0, 0.0) }
+    let (start, sweep) = angles
+    v.canvas_static("site", ui.Size { w: ICON_SIZE, h: ICON_SIZE }, |mut c| {
+        if active { paint_arc(mut c, start, sweep, THROB_COLOR) }
+    })
+}
+
+priv fn loading_test_draw(phase: u64, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        loading_icon(mut v, phase)
+    }
+}
+
+test "loading icon uses favicon footprint and Chromium arc state" {
+    let scene = ui.Scene.open<Msg>(64, 100.0, 100.0)
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    // Loading starts on the sweep-eased-in keyframe: 265 degrees for 5 degrees.
+    let _ = scene.step_with(2u64, mut sh, text, loading_test_draw)
+    let site = scene.rect_of(ui.key("root").child("site")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert site.x == 0.0 && site.y == 0.0 && site.w == 16.0 && site.h == 16.0
+    assert sh.core.fb.images.len() == 0u64
+    assert sh.core.fb.strokes.len() == 1u64
+    let st = sh.core.fb.strokes[0u64]
+    let ctrl = std.simd.f32x4.to_array(st.ctrl)
+    let end = std.simd.f32x4.to_array(st.end_w)
+    let meta = std.simd.u32x4.to_array(st.meta)
+    assert ctrl[0u64] == 8.0 && ctrl[1u64] == 8.0
+    assert (ctrl[2u64] - 4.625122).abs() < 0.0001
+    assert (ctrl[3u64] - 4.712389).abs() < 0.0001
+    assert end[0u64] == 7.0 && end[2u64] == 1.0
+    assert meta[2u64] == ui.CAP_ROUND && meta[3u64] == ui.engine.STROKE_ARC
+    // 98 ms is a half-degree rotation tie (rounds away from zero) and exercises
+    // the cubic-bezier sweep: start 293 degrees, end 309.973766 degrees.
+    scene.invalidate()
+    let _ = scene.step_with(2u64 | (98u64 << 2), mut sh, text, loading_test_draw)
+    let tctrl = std.simd.f32x4.to_array(sh.core.fb.strokes[0u64].ctrl)
+    assert (tctrl[2u64] - 5.1138147).abs() < 0.0001
+    assert (tctrl[3u64] - 5.4100628).abs() < 0.0001
+    // Waiting and loading paint the identical arc and ink at the same elapsed time.
+    scene.invalidate()
+    let _ = scene.step_with(1u64 | (330u64 << 2), mut sh, text, loading_test_draw)
+    assert sh.core.fb.strokes.len() == 1u64
+    let wst = sh.core.fb.strokes[0u64]
+    let wctrl = std.simd.f32x4.to_array(wst.ctrl)
+    let wend = std.simd.f32x4.to_array(wst.end_w)
+    let wink = std.simd.f16x4.to_array(wst.ink)
+    scene.invalidate()
+    let _ = scene.step_with(2u64 | (330u64 << 2), mut sh, text, loading_test_draw)
+    let lst = sh.core.fb.strokes[0u64]
+    let lctrl = std.simd.f32x4.to_array(lst.ctrl)
+    let lend = std.simd.f32x4.to_array(lst.end_w)
+    let link = std.simd.f16x4.to_array(lst.ink)
+    assert wctrl[2u64] == lctrl[2u64] && wctrl[3u64] == lctrl[3u64]
+    assert wend[0u64] == lend[0u64] && wend[2u64] == lend[2u64]
+    assert wink[0u64] == link[0u64] && wink[1u64] == link[1u64]
+    assert wink[2u64] == link[2u64] && wink[3u64] == link[3u64]
+    // An inactive low-bit value keeps the 16x16 slot but paints no stroke.
+    scene.invalidate()
+    let _ = scene.step_with(0u64, mut sh, text, loading_test_draw)
+    assert sh.core.fb.strokes.len() == 0u64
+}

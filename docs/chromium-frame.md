@@ -378,6 +378,186 @@ Details:
 | Top container height / content top | 86 / 86 |
 | Restored window corner radius | 8 |
 
+## Cursor behavior
+
+Same scope and Chromium revision as above: Windows desktop, normal restored
+browser window, horizontal tab strip, non-touch. The `Win32 cursor` column
+names the system cursor passed to `LoadCursor(nullptr, ...)` by
+[`WinCursorFactory`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/win/win_cursor_factory.cc#L144-L171);
+the actual pointer image can vary with the Windows pointer scheme and
+accessibility settings.
+
+### Dispatch and Win32 mapping
+
+- `views` picks the deepest view under the pointer and asks it for its cursor:
+  [`RootView::UpdateCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/widget/root_view.cc#L849-L855)
+  and
+  [`RootView::HandleMouseEnteredOrMoved`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/widget/root_view.cc#L946-L955).
+  The default
+  [`View::GetCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/view.cc#L1719-L1721)
+  returns `ui::Cursor()`, whose default type is `kNull`
+  ([`cursor.h:89`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/cursor/cursor.h#L89)).
+  `kNull` is documented as treated exactly like `kPointer`, the default
+  pointer ([`cursor_type.mojom:7-13`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/cursor/mojom/cursor_type.mojom#L7-L13)).
+- [`WinCursorFactory::GetCursorId`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/win/win_cursor_factory.cc#L39-L80)
+  maps `kNull`/`kPointer` to `IDC_ARROW`, `kHand` to `IDC_HAND`, `kIBeam` to
+  `IDC_IBEAM`, `kCross` to `IDC_CROSS`, `kWait` to `IDC_WAIT`, `kHelp` to
+  `IDC_HELP`, resize types to `IDC_SIZEWE`/`IDC_SIZENS`/`IDC_SIZENESW`/
+  `IDC_SIZENWSE`/`IDC_SIZEALL`, `kProgress` to `IDC_APPSTARTING`, and
+  `kNoDrop`/`kNotAllowed` to `IDC_NO`. System cursors are loaded with
+  `LoadCursor(nullptr, id)`
+  ([lines 152-157](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/win/win_cursor_factory.cc#L152-L157)).
+- [`HWNDMessageHandler::OnSetCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/win/hwnd_message_handler.cc#L3047-L3097)
+  handles `WM_SETCURSOR` by hit-test code. `HTCLIENT` applies the current view
+  cursor (set through
+  [`HWNDMessageHandler::SetCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/win/hwnd_message_handler.cc#L1125-L1131)).
+  `HTLEFT`/`HTRIGHT` -> `IDC_SIZEWE`; `HTTOP`/`HTBOTTOM` -> `IDC_SIZENS`;
+  `HTTOPLEFT`/`HTBOTTOMRIGHT` -> `IDC_SIZENWSE`; `HTTOPRIGHT`/`HTBOTTOMLEFT`
+  -> `IDC_SIZENESW`; `HTSIZE` -> `IDC_SIZENWSE`. Every other code, including
+  `HTCAPTION`, `HTMINBUTTON`, `HTMAXBUTTON`, `HTCLOSE` and `HTSYSMENU`, uses
+  `IDC_ARROW` ([lines 3059-3095](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/win/hwnd_message_handler.cc#L3059-L3095)).
+
+### Frame, window controls and top edges
+
+- [`BrowserFrameViewWin::NonClientHitTest`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_frame_view_win.cc#L279-L395):
+  points outside the frame view bounds return `HTNOWHERE` (lines 285-289), so
+  the Windows native frame handles those hit tests. With the tab strip visible
+  and the window restored, `top_border_thickness` is `kTabStripPadding = 6`
+  DIPs (lines 295-298). The function computes
+  [`GetHTComponentForFrame`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/window/frame_view.cc#L30-L72)
+  but forwards only `HTTOP` when `!IsMaximized()` (lines 327-340); `HTTOP`
+  becomes `IDC_SIZENS` in `OnSetCursor`.
+- `GetHTComponentForFrame` returns `HTTOPLEFT`/`HTTOPRIGHT` for the top-corner
+  strips (`resize_corner_width = 16 - FrameBorderThickness()`, lines 293 and
+  300-303). Those values are not forwarded by `BrowserFrameViewWin`, so inside
+  the client area those top-corner points fall through to the `BrowserView` or
+  caption-button result (`HTCLIENT`, `HTCAPTION`, `HTMINBUTTON`,
+  `HTMAXBUTTON` or `HTCLOSE`, all `IDC_ARROW`).
+- When maximized/condensed, `FrameTopBorderThickness(false)` is `0` for the
+  custom-drawn titlebar
+  ([`browser_frame_view_win.cc:511-523`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_frame_view_win.cc#L511-L523))
+  and `IsMaximized()` suppresses the `HTTOP` return, so no Chromium top-band
+  resize cursor is returned. Left/right/bottom resizing comes from the native
+  non-client frame: `BrowserDesktopWindowTreeHostWin::GetClientAreaInsets`
+  insets the client area by `frame_thickness` on left/right/bottom and by `0`
+  at the top for a non-maximized window
+  ([`browser_desktop_window_tree_host_win.cc:339-367`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc#L339-L367)).
+  `BrowserFrameViewWin::FrameBorderThickness()` returns `SM_CXSIZEFRAME` in
+  DIPs when restored and `0` when maximized/fullscreen
+  ([lines 485-490](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_frame_view_win.cc#L485-L490))
+  and feeds the corner width at line 302. Native-frame hit codes map per the
+  `OnSetCursor` table above.
+- [`BrowserView::NonClientHitTest`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_view.cc#L4703-L4917)
+  treats unobscured tab-strip/titlebar space as `HTCAPTION`
+  ([lines 4831-4847](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_view.cc#L4831-L4847)),
+  and the toolbar and tab controls below the top margin as `HTCLIENT`
+  ([lines 4888-4895](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_view.cc#L4888-L4895)).
+  Both resolve to `IDC_ARROW` for the cursor.
+- Caption buttons return `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` from
+  [`BrowserCaptionButtonContainer::NonClientHitTest`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc#L93-L136)
+  and therefore get `IDC_ARROW`. The DWM caption-button bounds are explicitly
+  excluded from the resize hit test, with a **1-DIP top inset** so a narrow
+  strip immediately above the buttons still exposes the resize border
+  ([`browser_frame_view_win.cc:357-391`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_frame_view_win.cc#L357-L391)).
+
+### Cursor by region
+
+| Region | Win32 cursor | Chromium behavior and source |
+| --- | --- | --- |
+| Frame UI default; toolbar buttons (back, forward, reload, home); omnibox leading icon; omnibox page-action icons; clear-all/content-setting icons; tab-search, new-tab, tab, tab-close; app-menu button and menu rows; caption buttons | `IDC_ARROW` | `View::GetCursor` default (`ui::Cursor()` -> `kNull` -> `kPointer` -> `IDC_ARROW`). `ToolbarButton` derives from `views::LabelButton` ([toolbar_button.h:51](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/toolbar/toolbar_button.h#L51)); `AppMenuButton` derives from `ToolbarButton` ([app_menu_button.h:31](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/app_menu_button.h#L31)); `PageActionView` derives from `IconLabelBubbleView`, which derives from `views::LabelButton` ([page_action_view.h:42](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/page_action/page_action_view.h#L42), [icon_label_bubble_view.h:45-46](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/location_bar/icon_label_bubble_view.h#L45-L46)); `Tab` derives from `TabSlotView` ([tab.h:67-72](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/tabs/tab.h#L67-L72)); `MenuItemView` derives from `View` ([menu_item_view.h:82](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/controls/menu/menu_item_view.h#L82)). None overrides `GetCursor`. `WindowsCaptionButton` derives from `views::Button` ([windows_caption_button.cc:29-34](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/windows_caption_button.cc#L29-L34)). |
+| Empty tab-strip / titlebar caption area | `IDC_ARROW` | `BrowserView::NonClientHitTest` returns `HTCAPTION`; `OnSetCursor` default is `IDC_ARROW`. |
+| Top 6 DIPs of restored window with tab strip visible (outside caption buttons and corner strips) | `IDC_SIZENS` | `BrowserFrameViewWin::NonClientHitTest` returns `HTTOP` from the 6-DIP top band; `OnSetCursor` maps `HTTOP` to `IDC_SIZENS`. |
+| Top-corner strips inside the client area | `IDC_ARROW` (except the 1-DIP strip above caption buttons) | `GetHTComponentForFrame` yields `HTTOPLEFT`/`HTTOPRIGHT`; `BrowserFrameViewWin` forwards only `HTTOP`, leaving the client or caption-button result. The 1-DIP top inset above the DWM caption-button bounds still returns the resize hit code ([lines 357-391](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/frame/browser_frame_view_win.cc#L357-L391)). |
+| Left/right/bottom native frame | `IDC_SIZEWE`, `IDC_SIZENS`, `IDC_SIZENWSE`, `IDC_SIZENESW` | Native frame points return `HTNOWHERE` from `BrowserFrameViewWin`; Windows computes the hit code; `OnSetCursor` maps it per above. |
+| Omnibox text area | `IDC_IBEAM` | `OmniboxViewViews` derives from `OmniboxContextMenuMixin<views::Textfield>` ([omnibox_view_views.h:82-85](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/omnibox/omnibox_view_views.h#L82-L85)); [`Textfield::GetCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/controls/textfield/textfield.cc#L758-L766) returns `kIBeam`. The text view is 24 DIP high (`34 - 2*5`, y = location-bar top + 5) and clipped to exclude `height()/2 = 17` DIP at each rounded end ([`location_bar_view.cc:882-887`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/location_bar/location_bar_view.cc#L882-L887), [`:996-1004`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/location_bar/location_bar_view.cc#L996-L1004), [`:1506-1511`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/location_bar/location_bar_view.cc#L1506-L1511); constants at [`layout_constants.cc:62-65`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/layout_constants.cc#L62-L65), [`:90-91`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/layout_constants.cc#L90-L91)). |
+| Omnibox selected text, hovered without a drag | `IDC_ARROW` | On Windows `PlatformStyle::kTextfieldUsesDragCursorWhenDraggable = !IS_MAC = true` ([platform_style.h:75-78](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/style/platform_style.h#L75-L78)). `Textfield::GetCursor` returns default `ui::Cursor()` (arrow) when `in_selection` is true and `drag_event` is false; during a `kMouseDragged` event it returns `kIBeam`. |
+| Omnibox rounded endcaps, padding and background outside the text field | `IDC_ARROW` | `LocationBarView` does not override `GetCursor`; `location_bounds.Intersect(GetLocalBoundsWithoutEndcaps())` keeps the text view out of the 17-DIP endcaps. Clicks on the rest of the bar are forwarded to `omnibox_view_` ([`OnMousePressed`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/browser/ui/views/location_bar/location_bar_view.cc#L1937-L1949)), but the default cursor remains `IDC_ARROW`. |
+| Web content link | `IDC_HAND` | UA stylesheet sets `a:-webkit-any-link { cursor: pointer; }` ([html.css:1849-1853](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/html/resources/html.css#L1849-L1853)). Blink's [`EventHandler::SelectCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L760-L766) maps `ECursor::kPointer` to `HandCursor()` -> `kHand` ([cursors.cc:47-48](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/platform/cursors.cc#L47-L48)) -> `IDC_HAND`. |
+| Web content link while mouse-selecting text | `IDC_IBEAM` | `EventHandler::SelectCursor` returns the I-beam when `IsSelectingLink(result)` is true ([lines 548-562](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L548-L562), [lines 760-766](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L760-L766)). |
+| Web content normal text / editable content / `cursor: auto` over text | `IDC_IBEAM` | `ECursor::kAuto` -> `SelectAutoCursor` -> `ShouldShowIBeamForNode` ([lines 564-573](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L564-L573), [lines 837-845](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L837-L845)): true for a text node that can start selection or is over a link, or for any editable node; `IBeamCursor()` is `kIBeam` ([cursors.cc:116-117](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/platform/cursors.cc#L116-L117)). |
+| Web content default / non-text (`cursor: default`) | `IDC_ARROW` | `EventHandler::SelectCursor` returns `PointerCursor()` for `ECursor::kDefault` ([line 824](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L824)); `PointerCursor()` is `CursorType::kPointer` ([cursors.cc:37-40](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/platform/cursors.cc#L37-L40)) -> `IDC_ARROW`. Blink `PointerCursor` is the arrow, not the hand. |
+| Views link (`views::Link`) in browser UI | `IDC_HAND`; disabled: `IDC_ARROW` | [`Link::GetCursor`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/views/controls/link.cc#L83-L88) returns `kHand` when `GetEnabledInViewsSubtree()` is true, otherwise default `ui::Cursor()` (`IDC_ARROW`). |
+
+### Blood Desktop implementation notes and limitations
+
+Blood implements the Win32 cursor policy in `desktop/ui/buttons.c` (`refresh_cursor`,
+`page_cursor_id`, `frame_hit`, `shell_address_bounds`, `shell_page_cursor`);
+the page CSS cursor query is in `desktop/src/browser.rs` (`cursor_expression`,
+`cursor_keyword`, `cursor_code`, `CursorState`) and `desktop/ui/main.blood`.
+The specs above are the Chromium reference; Blood's current differences are:
+
+- **Frame controls match the default arrow rule.** `refresh_cursor` selects
+  `IDC_ARROW` for everything outside the address field rectangle and the page
+  rectangle. Tabs, tab close, tab list, new tab, toolbar buttons, omnibox
+  icons, the app menu and menu rows therefore stay on the arrow, matching
+  Chromium's default Views cursor. Non-client hit codes are delegated to
+  `DefSubclassProc` from the `WM_SETCURSOR` subclass, so Windows supplies the
+  resize/caption cursors.
+- **Address field bounds and selection.** Blood passes the laid-out rectangle of
+  the `url` text field (28 DIP high in `main.blood`) to `shell_address_bounds`:
+  the full rectangle remains the double-click area, while the `IDC_IBEAM`
+  cursor is limited to the centered 24-DIP text view. Chromium's text view is 24 DIP
+  high (`y+5..y+29` in the 34-DIP location bar) and switches to `IDC_ARROW`
+  over selected text on Windows. Blood does not implement the selected-text
+  arrow exception.
+- **Popups suppress the address and page cursor regions.** `main.blood` calls
+  `Controller.address_bounds(...)` and `Controller.page_cursor(...)` with the
+  live rectangles only while `s.popup == 0`; when any Blood menu or popup is
+  open, both regions become `(0, 0, 0, 0)` and `refresh_cursor` falls back to
+  `IDC_ARROW`.
+- **Capture freezes the cursor.** `refresh_cursor` returns immediately while
+  `GetCapture()` is non-null; for `HTCLIENT`, `WM_SETCURSOR` returns `TRUE`
+  without changing the cursor during a captured drag.
+- **Top corners differ.** `frame_hit` returns `HTTOPLEFT`/`HTTOPRIGHT` for the
+  16-DIP top corners (and `HTLEFT`/`HTRIGHT`/`HTBOTTOM*` on the outer frame),
+  so Windows shows diagonal resize cursors there. Chromium's
+  `BrowserFrameViewWin::NonClientHitTest` forwards only `HTTOP` from the
+  client region; its top-corner client points return the `BrowserView` result.
+- **Page cursor is a computed-style approximation, not Blink's hit test.**
+  `cursor_expression` evaluates
+  `document.elementFromPoint(x, y)` and reads
+  `getComputedStyle(element).cursor`; `cursor_code` maps only a subset of CSS
+  keywords:
+  - `text` and `vertical-text` -> `IDC_IBEAM`;
+  - `pointer` -> `IDC_HAND`;
+  - `ew-resize`, `e-resize`, `w-resize`, `col-resize` -> `IDC_SIZEWE`;
+  - `ns-resize`, `n-resize`, `s-resize`, `row-resize` -> `IDC_SIZENS`;
+  - `crosshair` -> `IDC_CROSS`; `wait` -> `IDC_WAIT`;
+    `not-allowed`/`no-drop` -> `IDC_NO`; `move`/`all-scroll` -> `IDC_SIZEALL`;
+  - `nwse-resize`, `nw-resize`, `se-resize` -> `IDC_SIZENWSE`;
+    `nesw-resize`, `ne-resize`, `sw-resize` -> `IDC_SIZENESW`;
+  - `help` -> `IDC_HELP`; `progress` -> `IDC_APPSTARTING`;
+  - everything else, including `auto`, `default`, `none`, unknown keywords and
+    empty values -> `IDC_ARROW`.
+- **Resulting page-cursor differences from Chromium:**
+  - Ordinary selectable HTML text has computed `cursor: auto`; Blood shows
+    `IDC_ARROW`, while Chromium's `SelectAutoCursor` returns `IDC_IBEAM`
+    (`ShouldShowIBeamForNode`).
+  - A `cursor: pointer` link remains `IDC_HAND` while the mouse is selecting its
+    text; Chromium returns the I-beam via `IsSelectingLink`.
+  - `cursor: none` becomes `IDC_ARROW` in Blood; Chromium returns
+    `CursorType::kNone`, which removes the pointer.
+  - Custom `url(...)` cursor images are not rendered. Blood skips `url(...)`
+    segments and uses the trailing keyword, or `IDC_ARROW` if there is none;
+    Chromium supports custom cursor bitmaps (with a 128-DIP maximum,
+    [`Cursor::AreDimensionsValidForWeb`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/ui/base/cursor/cursor.cc#L93-L108),
+    [`event_handler.cc:702`](https://github.com/chromium/chromium/blob/d5259508ce2741a8a95a777bc5322901f84ffbf2/third_party/blink/renderer/core/input/event_handler.cc#L702)).
+  - Distinct cursors for `vertical-text`, `col-resize`, `row-resize`, `grab`,
+    `grabbing`, `zoom-in`, `zoom-out`, `copy`, `alias`, `context-menu` are not
+    reproduced; Blood either substitutes the mapped cursor above or uses the
+    arrow.
+  - Page CSS is sampled on pointer movement through CDP, at most one query in
+    flight and at most one per `CURSOR_INTERVAL = 20 ms`; a CSS cursor change
+    while the pointer is stationary is not queried until the pointer moves
+    again.
+- **Test coverage.** `tests/windows-cursors.py` is an optional live Win32 test
+  (requires pywin32 and an interactive desktop). It checks the system I-beam over
+  the address field, the arrow over page information/toolbar/tab, the horizontal
+  resize cursor on the left resize border, and, in a page, the hand over a link,
+  I-beam over a text input, crosshair for `cursor: crosshair`, the arrow for
+  `cursor: default`, and the arrow back over the frame toolbar. The differences
+  listed above are not covered by that test.
+
 ## 9. Blood Desktop implementation notes
 
 The tables above describe the Chromium reference. In Blood the visible portion

@@ -4,7 +4,12 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
-use std::{collections::HashMap, env, fs, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub fn data_url(html: &str) -> String {
     format!(
@@ -56,6 +61,20 @@ pub fn destination(text: &str) -> Option<String> {
     .then(|| u.into())
 }
 
+/// Per-tab navigation phase. It occupies the low two bits of
+/// [`Tab::loading_phase`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum LoadingPhase {
+    #[default]
+    Idle = 0,
+    /// A navigation was requested or started (`Page.frameStartedLoading`) but
+    /// no top-level document has committed yet.
+    Waiting = 1,
+    /// The top-level document committed (`Page.frameNavigated`) and has not
+    /// fired `Page.frameStoppedLoading`/`Page.loadEventFired` yet.
+    Loading = 2,
+}
+
 #[derive(Default)]
 pub struct Tab {
     pub id: String,
@@ -66,6 +85,171 @@ pub struct Tab {
     pub can_back: bool,
     pub can_forward: bool,
     pub error: String,
+    /// Navigation phase. `loading` always mirrors `phase != Idle`; the toolbar
+    /// and status text keep reading `loading`, while per-tab indicators read
+    /// `loading_phase`.
+    phase: LoadingPhase,
+    /// Monotonic time the current phase began (packed into `loading_phase`).
+    phase_started: Option<Instant>,
+    /// Monotonic time the current navigation began. Kept across Waiting ->
+    /// Loading so elapsed time never goes backwards within one navigation.
+    navigation_started: Option<Instant>,
+    /// Identifies the current navigation request so a late reply from a
+    /// superseded one cannot disturb the newer navigation.
+    navigation: u64,
+    /// Top-level frame id, learned from `Page.getFrameTree` and
+    /// `Page.frameNavigated`. Subframe loading events are ignored.
+    main_frame: Option<String>,
+    /// Whether the current navigation has produced a top-level loading event;
+    /// used to tell an accepted navigation from a no-op one.
+    loading_started: bool,
+    /// Set while a `Page.stopLoading` request is outstanding.
+    stop_requested: bool,
+}
+
+impl Tab {
+    /// Packed loading state: bits 0-1 are 0 idle, 1 waiting, 2 loading; the
+    /// remaining bits are elapsed milliseconds in the current phase. Elapsed
+    /// time comes from `std::time::Instant`, so it is monotonic and never
+    /// jumps backwards; idle is always exactly 0.
+    pub fn loading_phase(&self) -> u64 {
+        if self.phase == LoadingPhase::Idle {
+            return 0;
+        }
+        let max = (u64::MAX >> 2) as u128;
+        let elapsed = self
+            .phase_started
+            .or(self.navigation_started)
+            .map(|start| start.elapsed().as_millis())
+            .unwrap_or(0)
+            .min(max) as u64;
+        (elapsed << 2) | self.phase as u64
+    }
+
+    /// A navigation was requested (`Page.navigate`, `Page.reload` or a history
+    /// entry). Returns the new navigation generation.
+    fn begin_navigation(&mut self) -> u64 {
+        let now = Instant::now();
+        self.navigation = self.navigation.wrapping_add(1);
+        self.navigation_started = Some(now);
+        self.phase = LoadingPhase::Waiting;
+        self.phase_started = Some(now);
+        self.loading = true;
+        self.loading_started = false;
+        self.stop_requested = false;
+        self.error.clear();
+        self.navigation
+    }
+
+    fn finish_loading(&mut self) {
+        self.phase = LoadingPhase::Idle;
+        self.phase_started = None;
+        self.navigation_started = None;
+        self.loading = false;
+        self.loading_started = false;
+    }
+
+    /// Whether `frame_id` belongs to the top-level document.
+    fn is_main_frame(&self, frame_id: Option<&str>) -> bool {
+        match (self.main_frame.as_deref(), frame_id) {
+            (Some(main), Some(id)) => main == id,
+            // Until the top frame id is known, accept what arrives.
+            _ => true,
+        }
+    }
+
+    /// Top-level `Page.frameStartedLoading`: the request is provisional and
+    /// waiting for a response/commit. Repeating it for the same navigation
+    /// keeps the monotonic phase clock.
+    fn frame_started_loading(&mut self, frame_id: Option<&str>) {
+        if !self.is_main_frame(frame_id) {
+            return;
+        }
+        self.loading_started = true;
+        if self.phase == LoadingPhase::Waiting {
+            return;
+        }
+        let now = Instant::now();
+        self.navigation_started = Some(now);
+        self.phase = LoadingPhase::Waiting;
+        self.phase_started = Some(now);
+        self.loading = true;
+    }
+
+    fn frame_stopped_loading(&mut self, frame_id: Option<&str>) {
+        if self.is_main_frame(frame_id) && self.phase != LoadingPhase::Idle {
+            self.finish_loading();
+        }
+    }
+
+    /// Top-level `Page.frameNavigated`: the document committed, so loading
+    /// moves to phase 2. It also proves loading began when
+    /// `frameStartedLoading` was missed (for example after an attach).
+    fn frame_navigated(&mut self, frame_id: Option<&str>) {
+        if let Some(id) = frame_id {
+            self.main_frame = Some(id.to_owned());
+        }
+        self.loading_started = true;
+        if self.phase != LoadingPhase::Loading {
+            let now = Instant::now();
+            if self.navigation_started.is_none() {
+                self.navigation_started = Some(now);
+            }
+            self.phase = LoadingPhase::Loading;
+            self.phase_started = Some(now);
+        }
+        self.loading = true;
+        self.error.clear();
+    }
+
+    /// Same-document navigations emit no frame loading events. They complete a
+    /// waiting request immediately, but do not end a real document load.
+    fn navigated_within_document(&mut self) {
+        if self.phase == LoadingPhase::Waiting {
+            self.finish_loading();
+        }
+    }
+
+    /// The navigation command was accepted without ever emitting a loading
+    /// event (for example a reload blocked by `beforeunload`, or a no-op
+    /// history traversal). Clear only the optimistic waiting state.
+    fn abandon_waiting(&mut self) {
+        if self.phase == LoadingPhase::Waiting && !self.loading_started {
+            self.finish_loading();
+        }
+    }
+
+    fn load_event_fired(&mut self) {
+        if self.phase != LoadingPhase::Idle {
+            self.finish_loading();
+        }
+    }
+
+    /// A failed navigation or crashed page ends loading and records the error.
+    fn failed(&mut self, message: &str) {
+        self.error = message.to_owned();
+        self.finish_loading();
+    }
+
+    /// `Page.stopLoading` was requested. It is consumed by the stop reply and
+    /// by an aborted navigation reply so a user cancellation never shows
+    /// `net::ERR_ABORTED` as an error.
+    fn request_stop(&mut self) {
+        self.stop_requested = true;
+    }
+
+    fn stopped(&mut self) {
+        self.stop_requested = false;
+        if self.phase != LoadingPhase::Idle {
+            self.finish_loading();
+        }
+    }
+
+    fn set_main_frame(&mut self, frame_id: &str) {
+        if !frame_id.is_empty() {
+            self.main_frame = Some(frame_id.to_owned());
+        }
+    }
 }
 
 enum Request {
@@ -74,8 +258,233 @@ enum Request {
     Context(String, u64),
     History(String, i64),
     NavigationState(String),
+    FrameTree(String),
+    /// An explicit navigation command, tagged with the tab's navigation generation.
+    Navigate(u64),
+    /// `Page.stopLoading`, tagged with the tab's navigation generation.
+    Stop(u64),
     Copy,
     Check,
+    /// Page cursor query tagged with its tab session and cursor generation.
+    Cursor(String, u64),
+}
+
+/// Route a failed command reply to the tab that owns it. Returns true when
+/// the error belongs to the active tab and should go through `Browser::warn`.
+///
+/// A navigation error can arrive after the user switched tabs: it must finish
+/// that tab's Waiting/Loading phase even while another tab is active, and a
+/// reply from a superseded navigation must leave the newer one alone.
+fn apply_reply_error(
+    tabs: &mut [Tab],
+    active: usize,
+    tab: Option<usize>,
+    pending: &Option<Request>,
+    message: &str,
+    browser_level: bool,
+) -> bool {
+    if let Some(Request::Navigate(generation)) | Some(Request::Stop(generation)) = pending {
+        if tab.is_some_and(|i| tabs[i].navigation != *generation) {
+            return false;
+        }
+    }
+    let Some(i) = tab else {
+        return browser_level;
+    };
+    match pending {
+        Some(Request::Navigate(_)) => {
+            // Stopping a pending navigation makes Blood answer Page.navigate
+            // with net::ERR_ABORTED. That is a user cancellation, not an error.
+            if message == "net::ERR_ABORTED" && tabs[i].stop_requested {
+                tabs[i].stopped();
+            } else {
+                tabs[i].failed(message);
+            }
+            false
+        }
+        Some(Request::Stop(_)) => {
+            tabs[i].failed(message);
+            false
+        }
+        _ if i == active => true,
+        _ => false,
+    }
+}
+
+// Cap page cursor queries to 50 Hz (within the 30-60 Hz UI budget).
+const CURSOR_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Page cursor state for the active tab. At most one Runtime.evaluate is in
+/// flight; rapid pointer moves overwrite a single latest pending position.
+#[derive(Default)]
+struct CursorState {
+    code: u64,
+    generation: u64,
+    in_flight: Option<u64>,
+    pending: Option<(f32, f32)>,
+    last_requested: Option<(f32, f32)>,
+    last_sent: Option<Instant>,
+    last_position: Option<(f32, f32)>,
+}
+
+impl CursorState {
+    /// Latest position that may be queried now, or None while a request is in
+    /// flight, the position was already requested, or the rate limit applies.
+    fn ready(&self, now: Instant) -> Option<(f32, f32)> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let pos = self.pending?;
+        if self.last_requested == Some(pos) {
+            return None;
+        }
+        if self
+            .last_sent
+            .is_some_and(|last| now.saturating_duration_since(last) < CURSOR_INTERVAL)
+        {
+            return None;
+        }
+        Some(pos)
+    }
+
+    fn moved(&mut self, x: f32, y: f32) {
+        let pos = (x, y);
+        self.last_position = Some(pos);
+        self.pending = Some(pos);
+    }
+
+    fn sent(&mut self, id: u64, pos: (f32, f32), now: Instant) {
+        self.in_flight = Some(id);
+        self.pending = None;
+        self.last_requested = Some(pos);
+        self.last_sent = Some(now);
+    }
+
+    /// Finish the in-flight request. Replies for anything else are ignored so
+    /// a late answer from an older position, tab or navigation cannot apply.
+    fn finish(&mut self, id: u64, code: u64) {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+            self.code = code;
+        }
+    }
+
+    fn failed(&mut self, id: u64) {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+            self.code = 0;
+        }
+    }
+
+    fn leave(&mut self) {
+        self.code = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+        self.pending = None;
+        self.last_requested = None;
+        self.last_sent = None;
+        self.last_position = None;
+    }
+
+    /// Drop the current sample and any in-flight reply but keep the last
+    /// pointer position so a navigation/load event can re-query it.
+    fn invalidate(&mut self) {
+        self.code = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+        self.pending = None;
+        self.last_requested = None;
+        self.last_sent = None;
+    }
+
+    /// A document navigation invalidates the old page's cursor and reply, then
+    /// re-queries the same pointer position only if it was still over the page.
+    fn navigate(&mut self) {
+        self.invalidate();
+        self.pending = self.last_position;
+    }
+}
+
+/// Last top-level CSS cursor keyword, skipping any `url(...)` entries. CSS
+/// custom cursors use the trailing keyword as their fallback; without one the
+/// result is empty and renders as the default arrow.
+fn cursor_keyword(value: &str) -> String {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &byte) in value.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                segments.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&value[start..]);
+    for segment in segments.iter().rev() {
+        let keyword = segment.trim().to_ascii_lowercase();
+        if keyword.is_empty() || keyword.starts_with("url(") {
+            continue;
+        }
+        return keyword;
+    }
+    String::new()
+}
+
+/// Map a CSS cursor keyword (or an image cursor's keyword fallback) to the
+/// shell's Chromium-style cursor code. Unsupported keywords are the arrow.
+fn cursor_code(value: &str) -> u64 {
+    match cursor_keyword(value).as_str() {
+        "text" | "vertical-text" => 1,
+        "pointer" => 2,
+        "ew-resize" | "e-resize" | "w-resize" | "col-resize" => 3,
+        "ns-resize" | "n-resize" | "s-resize" | "row-resize" => 4,
+        "crosshair" => 5,
+        "wait" => 6,
+        "not-allowed" | "no-drop" => 7,
+        "move" | "all-scroll" => 8,
+        "nwse-resize" | "nw-resize" | "se-resize" => 9,
+        "nesw-resize" | "ne-resize" | "sw-resize" => 10,
+        "help" => 11,
+        "progress" => 12,
+        // auto, default, none, unknown keywords and empty values.
+        _ => 0,
+    }
+}
+
+/// The page is only read, never modified: no script is installed. The
+/// try/catch keeps a missing DOM helper or a detached document from raising a
+/// page exception; the result is then the default arrow.
+fn cursor_expression(x: f32, y: f32) -> String {
+    let x = if x.is_finite() {
+        x.clamp(-100000.0, 100000.0)
+    } else {
+        0.0
+    };
+    let y = if y.is_finite() {
+        y.clamp(-100000.0, 100000.0)
+    } else {
+        0.0
+    };
+    format!(
+        "(()=>{{try{{const e=document.elementFromPoint({x:.2},{y:.2});return e?getComputedStyle(e).cursor:''}}catch(_){{return ''}}}})()"
+    )
 }
 
 pub struct Browser {
@@ -107,6 +516,7 @@ pub struct Browser {
     pub check: Value,
     start: String,
     pending: HashMap<u64, Request>,
+    cursor: CursorState,
     surface: Option<Surface>,
 }
 
@@ -148,6 +558,7 @@ impl Browser {
             check: Value::Null,
             start,
             pending: HashMap::new(),
+            cursor: CursorState::default(),
             surface: None,
         }
     }
@@ -164,7 +575,35 @@ impl Browser {
         if t.sid.is_empty() {
             return 0;
         }
-        self.engine.send(&t.sid, method, params)
+        let sid = t.sid.clone();
+        let id = self.engine.send(&sid, method, params);
+        if id == 0 {
+            return 0;
+        }
+        match method {
+            "Page.navigate" | "Page.reload" => {
+                self.cursor.invalidate();
+                let generation = self.begin_navigation(self.active);
+                self.pending.insert(id, Request::Navigate(generation));
+            }
+            "Page.stopLoading" => {
+                // Blood only aborts a pending navigation here; once a document
+                // has committed it emits no loading event at all. The command
+                // reply is therefore the fallback that ends the UI loading
+                // state (see Request::Stop handling).
+                let generation = self.tabs[self.active].navigation;
+                self.tabs[self.active].request_stop();
+                self.pending.insert(id, Request::Stop(generation));
+            }
+            _ => {}
+        }
+        id
+    }
+    fn begin_navigation(&mut self, index: usize) -> u64 {
+        let Some(t) = self.tabs.get_mut(index) else {
+            return 0;
+        };
+        t.begin_navigation()
     }
     pub fn new_tab(&mut self, url: &str) {
         let id = self
@@ -214,16 +653,34 @@ impl Browser {
                 .send("", "Target.closeTarget", json!({"targetId":t.id}));
         }
     }
+    /// Reorder tabs in this window without touching sessions, targets, or the
+    /// active tab's surface/frame. `to` is the tab's final index (clamped).
+    /// Target events stay addressed by target ID/session, so events arriving
+    /// after the move still resolve to the moved tab at its new index.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        reorder_tabs(&mut self.tabs, &mut self.active, from, to);
+    }
     pub fn go(&mut self, url: &str) {
         self.cancel_context();
+        self.cursor.invalidate();
         self.editing = false;
-        if let Some(t) = self.tabs.get_mut(self.active) {
-            t.error.clear();
-            t.loading = true;
-        }
+        // `command` marks the tab Waiting once Page.navigate is actually sent,
+        // so a tab without a session cannot get stuck loading.
         self.command("Page.navigate", json!({"url":url}));
     }
+    /// Reload the active tab. `command` tracks the Page.reload request so the
+    /// tab enters Waiting until the top-level frame commits or fails.
+    pub fn reload(&mut self) {
+        self.command("Page.reload", json!({}));
+    }
+    /// Stop loading the active tab. Blood cancels a pending navigation with
+    /// Page.stopLoading; if the document already committed, the command reply
+    /// still returns the tab to idle.
+    pub fn stop_loading(&mut self) {
+        self.command("Page.stopLoading", json!({}));
+    }
     pub fn history_move(&mut self, delta: i64) {
+        self.cursor.invalidate();
         let id = self.command("Page.getNavigationHistory", json!({}));
         if id != 0 {
             self.pending.insert(
@@ -239,6 +696,10 @@ impl Browser {
         self.pending
             .insert(id, Request::NavigationState(session.into()));
     }
+    fn refresh_frame_tree(&mut self, session: &str) {
+        let id = self.engine.send(session, "Page.getFrameTree", json!({}));
+        self.pending.insert(id, Request::FrameTree(session.into()));
+    }
     pub fn copy(&mut self) {
         let id=self.command("Runtime.evaluate",json!({"expression":"(()=>{const e=document.activeElement;return e && typeof e.selectionStart==='number' ? e.value.slice(e.selectionStart,e.selectionEnd) : String(getSelection())})()","returnByValue":true}));
         if id != 0 {
@@ -252,6 +713,48 @@ impl Browser {
         );
         if id != 0 {
             self.pending.insert(id, Request::Check);
+        }
+    }
+    /// Pointer moved to (x, y) in page CSS pixels. The CSS cursor at that
+    /// point is queried over CDP Runtime.evaluate, coalescing rapid moves to
+    /// one request in flight plus the latest position at up to 50 Hz.
+    pub fn cursor_move(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.cursor.moved(x, y);
+        self.pump_cursor(Instant::now());
+    }
+    /// Pointer left the page. Restore the arrow immediately and ignore any
+    /// pending or in-flight cursor sample.
+    pub fn cursor_leave(&mut self) {
+        self.cursor.leave();
+    }
+    /// Current page cursor code:
+    /// 0 arrow/default/auto, 1 text, 2 pointer, 3 WE, 4 NS, 5 cross, 6 wait,
+    /// 7 not-allowed, 8 move, 9 NWSE, 10 NESW, 11 help, 12 progress.
+    pub fn page_cursor(&self) -> u64 {
+        self.cursor.code
+    }
+    fn pump_cursor(&mut self, now: Instant) {
+        let Some(pos) = self.cursor.ready(now) else { return };
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if tab.sid.is_empty() {
+            return;
+        }
+        let session = tab.sid.clone();
+        let generation = self.cursor.generation;
+        let id = self.command(
+            "Runtime.evaluate",
+            json!({
+                "expression": cursor_expression(pos.0, pos.1),
+                "returnByValue": true,
+            }),
+        );
+        if id != 0 {
+            self.cursor.sent(id, pos, now);
+            self.pending
+                .insert(id, Request::Cursor(session, generation));
         }
     }
     pub fn star(&mut self) {
@@ -302,6 +805,7 @@ impl Browser {
             return;
         }
         self.cancel_context();
+        self.cursor.leave();
         if self.tab().is_some_and(|t| !t.sid.is_empty()) {
             self.command("Page.stopScreencast", json!({}));
         }
@@ -340,8 +844,7 @@ impl Browser {
     }
     pub fn warn(&mut self, msg: &str) {
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.error = msg.into();
-            t.loading = false;
+            t.failed(msg);
         } else {
             self.fatal = msg.into();
         }
@@ -392,7 +895,18 @@ impl Browser {
                 .or_else(|| reply["errorText"].as_str())
                 .filter(|s| !s.is_empty())
             {
-                if sid.is_empty() || tab == Some(self.active) {
+                if matches!(&pending, Some(Request::Cursor(..))) {
+                    // The cursor is advisory: a destroyed execution context or
+                    // navigation race must not surface as a page error.
+                    self.cursor.failed(id);
+                } else if apply_reply_error(
+                    &mut self.tabs,
+                    self.active,
+                    tab,
+                    &pending,
+                    msg,
+                    sid.is_empty(),
+                ) {
                     self.warn(msg)
                 }
                 return;
@@ -426,6 +940,7 @@ impl Browser {
                         self.tabs[i].sid = session.into();
                         self.engine.send(session, "Page.enable", json!({}));
                         self.refresh_navigation(session);
+                        self.refresh_frame_tree(session);
                         if self.active == i {
                             self.activate(i);
                         }
@@ -441,11 +956,44 @@ impl Browser {
                 Some(Request::History(session, delta)) => {
                     let at = reply["currentIndex"].as_i64().unwrap_or(0) + delta;
                     if let Some(entry) = reply["entries"].get(at as usize) {
-                        self.engine.send(
+                        let id = self.engine.send(
                             &session,
                             "Page.navigateToHistoryEntry",
                             json!({"entryId":entry["id"]}),
                         );
+                        if id != 0 {
+                            if let Some(i) = self.tabs.iter().position(|t| t.sid == session) {
+                                let generation = self.begin_navigation(i);
+                                self.pending.insert(id, Request::Navigate(generation));
+                            }
+                        }
+                    }
+                }
+                Some(Request::FrameTree(session)) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.sid == session) {
+                        if let Some(id) = reply["frameTree"]["frame"]["id"].as_str() {
+                            t.set_main_frame(id);
+                        }
+                    }
+                }
+                Some(Request::Navigate(generation)) => {
+                    // Accepted navigation: the Page loading events drive the
+                    // rest. Never revive the phase here: a fast or cached page
+                    // may already have emitted its final frameStoppedLoading.
+                    // If the reply arrives while still optimistically waiting
+                    // and no top-level loading event ever started, the request
+                    // was a no-op (e.g. beforeunload blocked a reload).
+                    if let Some(i) = tab {
+                        if self.tabs[i].navigation == generation {
+                            self.tabs[i].abandon_waiting();
+                        }
+                    }
+                }
+                Some(Request::Stop(generation)) => {
+                    if let Some(i) = tab {
+                        if self.tabs[i].navigation == generation {
+                            self.tabs[i].stopped();
+                        }
                     }
                 }
                 Some(Request::Copy) => {
@@ -454,9 +1002,32 @@ impl Browser {
                     }
                 }
                 Some(Request::Check) => self.check = reply["result"]["value"].clone(),
+                Some(Request::Cursor(session, generation)) => {
+                    if generation == self.cursor.generation
+                        && self.tab().is_some_and(|t| t.sid == session)
+                    {
+                        let code =
+                            cursor_code(reply["result"]["value"].as_str().unwrap_or(""));
+                        self.cursor.finish(id, code);
+                    } else if self.cursor.in_flight == Some(id) {
+                        self.cursor.finish(id, 0);
+                    }
+                }
                 None => {}
             }
             return;
+        }
+        if tab == Some(self.active) {
+            match method {
+                "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                    self.cursor.navigate()
+                }
+                "Page.navigatedWithinDocument" | "Page.loadEventFired" => {
+                    self.cursor.navigate()
+                }
+                "Inspector.targetCrashed" => self.cursor.leave(),
+                _ => {}
+            }
         }
         match method {
             "Desktop.ready" => {
@@ -581,20 +1152,36 @@ impl Browser {
             }
             _ => {
                 if let Some(i) = tab {
+                    // Blood emits frameStartedLoading/frameStoppedLoading for
+                    // every frame in the page, with only a frameId (no
+                    // loaderId), so Tab filters them to the top-level frame.
+                    // There is no Page-domain navigation failure event: a
+                    // browser-initiated failure arrives as Page.navigate's
+                    // result.errorText (handled above via warn), and a
+                    // renderer-initiated failure only emits
+                    // Page.frameStoppedLoading (cdp_nav.blood nav_failed).
+                    // Network.loadingFailed would need Network.enable, which
+                    // this controller does not issue.
                     match method {
                         "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                            self.tabs[i].frame_navigated(p["frame"]["id"].as_str());
                             self.location(i, p["frame"]["url"].as_str().unwrap_or(""));
                             self.refresh_navigation(sid);
                         }
-                        "Page.navigatedWithinDocument" => self.refresh_navigation(sid),
-                        "Page.frameStartedLoading" => self.tabs[i].loading = true,
-                        "Page.frameStoppedLoading" | "Page.loadEventFired" => {
-                            self.tabs[i].loading = false
+                        "Page.navigatedWithinDocument" => {
+                            self.tabs[i].navigated_within_document();
+                            self.refresh_navigation(sid);
                         }
-                        "Inspector.targetCrashed" => {
-                            self.tabs[i].error =
-                                "Page process stopped. Close this tab and open a new one.".into()
+                        "Page.frameStartedLoading" => {
+                            self.tabs[i].frame_started_loading(p["frameId"].as_str());
                         }
+                        "Page.frameStoppedLoading" => {
+                            self.tabs[i].frame_stopped_loading(p["frameId"].as_str());
+                        }
+                        "Page.loadEventFired" => self.tabs[i].load_event_fired(),
+                        "Inspector.targetCrashed" => self.tabs[i].failed(
+                            "Page process stopped. Close this tab and open a new one.",
+                        ),
                         "Page.javascriptDialogOpening" => {
                             self.engine.send(
                                 sid,
@@ -631,18 +1218,54 @@ impl Browser {
             let Ok(v) = self.engine.events.try_recv() else {
                 break;
             };
+            let cursor_reply = v["id"]
+                .as_u64()
+                .is_some_and(|id| matches!(self.pending.get(&id), Some(Request::Cursor(..))));
+            let before = self.cursor.code;
             // Mouse movement, screencast ACKs and viewport changes return
             // empty replies. Process them without rebuilding the entire UI.
             changed |= v.get("method").is_some_and(|m| m != "Page.frameResized")
                 || v.get("error").is_some()
                 || v["result"].get("errorText").is_some()
-                || v["id"]
-                    .as_u64()
-                    .is_some_and(|id| self.pending.contains_key(&id));
+                || v["id"].as_u64().is_some_and(|id| {
+                    self.pending.contains_key(&id)
+                        && !matches!(self.pending.get(&id), Some(Request::Cursor(..)))
+                });
             self.event(v);
+            if cursor_reply {
+                // Cursor samples arrive at up to 50 Hz; only rebuild the UI
+                // when the reported cursor code actually changed.
+                changed |= self.cursor.code != before;
+            }
         }
+        self.pump_cursor(Instant::now());
         changed
     }
+}
+
+// Move a tab to its final index and keep the same tab active. Returns whether
+// the order changed.
+fn reorder_tabs<T>(tabs: &mut Vec<T>, active: &mut usize, from: usize, to: usize) -> bool {
+    let len = tabs.len();
+    if from >= len {
+        return false;
+    }
+    let to = to.min(len - 1);
+    if from == to {
+        return false;
+    }
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    *active = if *active == from {
+        to
+    } else if from < *active && *active <= to {
+        *active - 1
+    } else if to <= *active && *active < from {
+        *active + 1
+    } else {
+        *active
+    };
+    true
 }
 
 // Keep CSS coordinates stable. Only lower the raster scale when the requested
@@ -690,6 +1313,61 @@ mod tests {
         assert_eq!(destination("blood://newtab"), Some(home()));
     }
     #[test]
+    fn reorder_keeps_active_tab_identity() {
+        // Moving the active tab follows it.
+        let mut tabs = vec!["a", "b", "c", "d"];
+        let mut active = 2;
+        assert!(reorder_tabs(&mut tabs, &mut active, 2, 0));
+        assert_eq!(tabs, ["c", "a", "b", "d"]);
+        assert_eq!(tabs[active], "c");
+        assert!(reorder_tabs(&mut tabs, &mut active, 0, 3));
+        assert_eq!(tabs, ["a", "b", "d", "c"]);
+        assert_eq!(tabs[active], "c");
+
+        // Moving another tab across the active one shifts its index.
+        let mut tabs = vec!["a", "b", "c", "d"];
+        let mut active = 2;
+        assert!(reorder_tabs(&mut tabs, &mut active, 0, 3));
+        assert_eq!(tabs, ["b", "c", "d", "a"]);
+        assert_eq!(tabs[active], "c");
+        assert!(reorder_tabs(&mut tabs, &mut active, 3, 0));
+        assert_eq!(tabs, ["a", "b", "c", "d"]);
+        assert_eq!(tabs[active], "c");
+
+        // Moving a non-active tab within the active tab's other side is a no-op
+        // for the active index.
+        let mut tabs = vec!["a", "b", "c", "d"];
+        let mut active = 2;
+        assert!(reorder_tabs(&mut tabs, &mut active, 0, 1));
+        assert_eq!(tabs, ["b", "a", "c", "d"]);
+        assert_eq!(tabs[active], "c");
+        assert!(reorder_tabs(&mut tabs, &mut active, 3, 2));
+        assert_eq!(tabs, ["b", "a", "d", "c"]);
+        assert_eq!(tabs[active], "c");
+    }
+
+    #[test]
+    fn reorder_clamps_and_ignores_invalid_moves() {
+        let mut tabs = vec!["a", "b", "c"];
+        let mut active = 0;
+        // `to` past the end means "last".
+        assert!(reorder_tabs(&mut tabs, &mut active, 0, 99));
+        assert_eq!(tabs, ["b", "c", "a"]);
+        assert_eq!(tabs[active], "a");
+        // Same position or an invalid source leaves everything untouched.
+        assert!(!reorder_tabs(&mut tabs, &mut active, 2, 2));
+        assert!(!reorder_tabs(&mut tabs, &mut active, 3, 0));
+        assert_eq!(tabs, ["b", "c", "a"]);
+        assert_eq!(active, 2);
+
+        let mut empty: Vec<&str> = vec![];
+        let mut active = 0;
+        assert!(!reorder_tabs(&mut empty, &mut active, 0, 0));
+        assert!(empty.is_empty());
+        assert_eq!(active, 0);
+    }
+
+    #[test]
     fn refuse_credentials_and_unsupported_addresses() {
         for s in [
             "https://user:pass@example.org",
@@ -702,5 +1380,433 @@ mod tests {
         ] {
             assert!(destination(s).is_none());
         }
+    }
+
+    fn ago(millis: u64) -> std::time::Instant {
+        std::time::Instant::now() - std::time::Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn loading_phase_packs_phase_and_elapsed_milliseconds() {
+        let mut tab = Tab::default();
+        assert!(!tab.loading && tab.loading_phase() == 0);
+
+        // The request enters Waiting immediately.
+        assert_eq!(tab.begin_navigation(), 1);
+        assert!(tab.loading);
+        assert_eq!(tab.loading_phase() & 3, 1);
+        tab.phase_started = Some(ago(50));
+        assert!(tab.loading_phase() >> 2 >= 50);
+
+        // frameStartedLoading stays in Waiting (provisional) and keeps the
+        // monotonic clock of the navigation/phase.
+        let navigation_start = tab.navigation_started.unwrap();
+        let phase_start = tab.phase_started.unwrap();
+        tab.frame_started_loading(Some("main"));
+        assert!(tab.loading);
+        assert_eq!(tab.loading_phase() & 3, 1);
+        assert_eq!(tab.navigation_started, Some(navigation_start));
+        assert_eq!(tab.phase_started, Some(phase_start));
+
+        // The top-level commit moves to Loading and restarts that phase clock
+        // while the navigation clock keeps running.
+        tab.frame_navigated(Some("main"));
+        assert!(tab.loading);
+        assert_eq!(tab.loading_phase() & 3, 2);
+        assert_eq!(tab.navigation_started, Some(navigation_start));
+        tab.phase_started = Some(ago(40));
+        let before = tab.loading_phase();
+        // A repeated commit must not reset the monotonic phase clock.
+        tab.frame_navigated(Some("main"));
+        let after = tab.loading_phase();
+        assert_eq!(after & 3, 2);
+        assert!(after >> 2 >= before >> 2 && before >> 2 >= 40);
+
+        tab.load_event_fired();
+        assert!(!tab.loading && tab.loading_phase() == 0);
+
+        // A new navigation gets its own generation and fresh clock.
+        assert_eq!(tab.begin_navigation(), 2);
+        assert_eq!(tab.loading_phase() & 3, 1);
+        assert!(tab.navigation_started.unwrap() >= navigation_start);
+        assert!(tab.phase_started.unwrap() > phase_start);
+    }
+
+    #[test]
+    fn subframe_events_do_not_drive_the_tab() {
+        let mut tab = Tab::default();
+        tab.set_main_frame("top");
+        // A subframe starting while idle must not show the tab as loading.
+        tab.frame_started_loading(Some("child"));
+        assert_eq!(tab.loading_phase(), 0);
+        assert!(!tab.loading);
+
+        tab.begin_navigation();
+        tab.frame_started_loading(Some("child"));
+        assert_eq!(tab.loading_phase() & 3, 1);
+        tab.frame_started_loading(Some("top"));
+        assert_eq!(tab.loading_phase() & 3, 1);
+        tab.frame_navigated(Some("top"));
+        assert_eq!(tab.loading_phase() & 3, 2);
+        tab.frame_stopped_loading(Some("child"));
+        assert_eq!(tab.loading_phase() & 3, 2);
+        tab.frame_stopped_loading(Some("top"));
+        assert_eq!(tab.loading_phase(), 0);
+        assert!(!tab.loading);
+    }
+
+    #[test]
+    fn failed_and_stopped_navigations_return_to_idle() {
+        // A failure records the message and clears loading.
+        let mut tab = Tab::default();
+        tab.begin_navigation();
+        tab.frame_started_loading(Some("top"));
+        tab.failed("net::ERR_NAME_NOT_RESOLVED");
+        assert_eq!(tab.error, "net::ERR_NAME_NOT_RESOLVED");
+        assert!(!tab.loading && tab.loading_phase() == 0);
+
+        // Stopping clears loading even without a frameStoppedLoading event,
+        // both while waiting and after commit.
+        let mut tab = Tab::default();
+        tab.begin_navigation();
+        tab.frame_started_loading(Some("top"));
+        tab.request_stop();
+        tab.stopped();
+        assert!(tab.error.is_empty());
+        assert!(!tab.loading && tab.loading_phase() == 0);
+        tab.begin_navigation();
+        tab.frame_navigated(Some("top"));
+        assert_eq!(tab.loading_phase() & 3, 2);
+        tab.request_stop();
+        tab.stopped();
+        assert!(tab.error.is_empty());
+        assert!(!tab.loading && tab.loading_phase() == 0);
+
+        // A same-document navigation completes a waiting request immediately,
+        // but does not cut short a committed document load.
+        let mut tab = Tab::default();
+        tab.begin_navigation();
+        tab.navigated_within_document();
+        assert!(!tab.loading && tab.loading_phase() == 0);
+        tab.begin_navigation();
+        tab.abandon_waiting();
+        assert!(!tab.loading && tab.loading_phase() == 0);
+        tab.begin_navigation();
+        tab.frame_started_loading(Some("top"));
+        tab.abandon_waiting();
+        assert_eq!(tab.loading_phase() & 3, 1);
+        tab.frame_navigated(Some("top"));
+        tab.navigated_within_document();
+        assert!(tab.loading && tab.loading_phase() & 3 == 2);
+
+        // A commit after an attach (frameStartedLoading missed) still shows
+        // loading until the load/stop event arrives.
+        let mut tab = Tab::default();
+        tab.frame_navigated(Some("top"));
+        assert!(tab.loading && tab.loading_phase() & 3 == 2);
+        tab.frame_stopped_loading(Some("top"));
+        assert!(!tab.loading && tab.loading_phase() == 0);
+    }
+
+    #[test]
+    fn navigation_error_reply_updates_its_tab_after_tab_switch() {
+        let mut tabs = vec![Tab::default(), Tab::default()];
+        tabs[0].sid = "a".into();
+        tabs[1].sid = "b".into();
+        let generation = tabs[0].begin_navigation();
+        tabs[0].frame_started_loading(Some("top"));
+        assert_eq!(tabs[0].loading_phase() & 3, 1);
+        // The user switches to tab 1 before tab 0's error reply arrives.
+        let pending = Some(Request::Navigate(generation));
+        let warn = apply_reply_error(
+            &mut tabs,
+            1,
+            Some(0),
+            &pending,
+            "net::ERR_NAME_NOT_RESOLVED",
+            false,
+        );
+        assert!(!warn);
+        assert_eq!(tabs[0].error, "net::ERR_NAME_NOT_RESOLVED");
+        assert!(!tabs[0].loading && tabs[0].loading_phase() == 0);
+        assert!(tabs[1].error.is_empty());
+        assert!(!tabs[1].loading && tabs[1].loading_phase() == 0);
+    }
+
+    #[test]
+    fn stale_navigation_error_reply_does_not_clear_the_newer_navigation() {
+        let mut tabs = vec![Tab::default()];
+        tabs[0].sid = "a".into();
+        let stale = tabs[0].begin_navigation();
+        let current = tabs[0].begin_navigation();
+        tabs[0].frame_started_loading(Some("top"));
+        // Errors for a superseded navigation are ignored for both navigate and
+        // stop replies.
+        assert!(!apply_reply_error(
+            &mut tabs,
+            0,
+            Some(0),
+            &Some(Request::Navigate(stale)),
+            "net::ERR_ABORTED",
+            false,
+        ));
+        assert!(!apply_reply_error(
+            &mut tabs,
+            0,
+            Some(0),
+            &Some(Request::Stop(stale)),
+            "net::ERR_ABORTED",
+            false,
+        ));
+        assert!(tabs[0].error.is_empty());
+        assert!(tabs[0].loading && tabs[0].loading_phase() & 3 == 1);
+        // The current navigation still finishes and records its own error.
+        assert!(!apply_reply_error(
+            &mut tabs,
+            0,
+            Some(0),
+            &Some(Request::Navigate(current)),
+            "net::ERR_NAME_NOT_RESOLVED",
+            false,
+        ));
+        assert_eq!(tabs[0].error, "net::ERR_NAME_NOT_RESOLVED");
+        assert!(!tabs[0].loading && tabs[0].loading_phase() == 0);
+    }
+
+    #[test]
+    fn stop_and_non_navigation_error_replies_keep_tab_routing() {
+        let mut tabs = vec![Tab::default(), Tab::default()];
+        // Stopping an inactive tab's pending navigation suppresses ERR_ABORTED.
+        let generation = tabs[0].begin_navigation();
+        tabs[0].frame_started_loading(Some("top"));
+        tabs[0].request_stop();
+        assert!(!apply_reply_error(
+            &mut tabs,
+            1,
+            Some(0),
+            &Some(Request::Navigate(generation)),
+            "net::ERR_ABORTED",
+            false,
+        ));
+        assert!(tabs[0].error.is_empty());
+        assert!(!tabs[0].loading && tabs[0].loading_phase() == 0);
+        // Non-navigation errors stay active-only; browser-level errors warn.
+        tabs[0].failed("old");
+        assert!(!apply_reply_error(
+            &mut tabs,
+            1,
+            Some(0),
+            &Some(Request::Copy),
+            "boom",
+            false,
+        ));
+        assert_eq!(tabs[0].error, "old");
+        assert!(apply_reply_error(
+            &mut tabs,
+            1,
+            Some(1),
+            &Some(Request::Copy),
+            "boom",
+            false,
+        ));
+        assert!(apply_reply_error(
+            &mut tabs,
+            1,
+            None,
+            &None,
+            "boom",
+            true,
+        ));
+        assert!(!apply_reply_error(
+            &mut tabs,
+            1,
+            None,
+            &None,
+            "boom",
+            false,
+        ));
+    }
+
+    #[test]
+    fn cursor_keywords_map_to_shell_codes() {
+        for (css, code) in [
+            ("", 0),
+            ("auto", 0),
+            ("default", 0),
+            ("none", 0),
+            ("text", 1),
+            ("vertical-text", 1),
+            ("pointer", 2),
+            ("ew-resize", 3),
+            ("e-resize", 3),
+            ("w-resize", 3),
+            ("col-resize", 3),
+            ("ns-resize", 4),
+            ("n-resize", 4),
+            ("s-resize", 4),
+            ("row-resize", 4),
+            ("crosshair", 5),
+            ("wait", 6),
+            ("not-allowed", 7),
+            ("no-drop", 7),
+            ("move", 8),
+            ("all-scroll", 8),
+            ("nwse-resize", 9),
+            ("nw-resize", 9),
+            ("se-resize", 9),
+            ("nesw-resize", 10),
+            ("ne-resize", 10),
+            ("sw-resize", 10),
+            ("help", 11),
+            ("progress", 12),
+            ("  Pointer  ", 2),
+            ("grab", 0),
+            ("zoom-in", 0),
+            ("bogus", 0),
+        ] {
+            assert_eq!(cursor_code(css), code, "cursor {css:?}");
+        }
+    }
+
+    #[test]
+    fn cursor_images_fall_back_to_their_css_keyword() {
+        // Custom image cursors are not drawn; only the trailing CSS keyword is.
+        assert_eq!(cursor_code("url(foo.cur), pointer"), 2);
+        assert_eq!(cursor_code("url(a.cur), url(b.cur) 4 4, ew-resize"), 3);
+        assert_eq!(cursor_code("url(\"a,b.cur\"), text"), 1);
+        assert_eq!(cursor_code("url('x),y.cur'), help"), 11);
+        // A URL without a fallback keyword is the default arrow.
+        assert_eq!(cursor_code("url(foo.cur)"), 0);
+        assert_eq!(cursor_code("url(foo.cur) 2 2"), 0);
+        assert_eq!(cursor_code("url(a.cur), url(b.cur)"), 0);
+        // Invalid/unclosed parentheses still terminate safely.
+        assert_eq!(cursor_code("url(foo.cur, pointer"), 0);
+        assert_eq!(cursor_code("url(foo.cur), auto"), 0);
+    }
+
+    #[test]
+    fn cursor_expression_reads_only_the_css_cursor() {
+        assert_eq!(
+            cursor_expression(120.0, 45.5),
+            "(()=>{try{const e=document.elementFromPoint(120.00,45.50);return e?getComputedStyle(e).cursor:''}catch(_){return ''}})()"
+        );
+        // Non-finite coordinates cannot leak NaN/Infinity into the page script.
+        assert_eq!(
+            cursor_expression(f32::NAN, f32::INFINITY),
+            "(()=>{try{const e=document.elementFromPoint(0.00,0.00);return e?getComputedStyle(e).cursor:''}catch(_){return ''}})()"
+        );
+        assert!(cursor_expression(-5.0, 2.25).contains("elementFromPoint(-5.00,2.25)"));
+    }
+
+    #[test]
+    fn cursor_state_coalesces_and_rate_limits() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        assert_eq!(cursor.ready(t0), None);
+
+        cursor.moved(10.0, 20.0);
+        assert_eq!(cursor.ready(t0), Some((10.0, 20.0)));
+        cursor.sent(1, (10.0, 20.0), t0);
+
+        // While one request is in flight, rapid moves keep only the latest.
+        cursor.moved(11.0, 20.0);
+        cursor.moved(12.0, 20.0);
+        assert_eq!(cursor.ready(t0), None);
+        assert_eq!(cursor.ready(t0 + Duration::from_millis(50)), None);
+
+        // The reply finishes request 1; the newest position is then rate
+        // limited to 50 Hz from the last request.
+        cursor.finish(1, 2);
+        assert_eq!(cursor.code, 2);
+        assert_eq!(cursor.ready(t0 + Duration::from_millis(19)), None);
+        assert_eq!(
+            cursor.ready(t0 + Duration::from_millis(20)),
+            Some((12.0, 20.0))
+        );
+        let t1 = t0 + Duration::from_millis(20);
+        cursor.sent(2, (12.0, 20.0), t1);
+        cursor.finish(2, 2);
+
+        // Returning to the already requested position does not re-query.
+        cursor.moved(12.0, 20.0);
+        assert_eq!(cursor.ready(t1 + Duration::from_millis(100)), None);
+
+        // A new position after the interval does.
+        cursor.moved(13.0, 20.0);
+        assert_eq!(
+            cursor.ready(t1 + Duration::from_millis(100)),
+            Some((13.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn cursor_state_ignores_stale_replies_after_leave_and_navigation() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(5.0, 6.0);
+        cursor.sent(1, (5.0, 6.0), t0);
+        cursor.moved(7.0, 8.0);
+        cursor.finish(1, 1);
+        assert_eq!(cursor.code, 1);
+
+        // Leaving clears the code immediately and rejects the old reply.
+        cursor.moved(9.0, 9.0);
+        cursor.sent(2, (9.0, 9.0), t0);
+        cursor.leave();
+        assert_eq!(cursor.code, 0);
+        assert_eq!(cursor.in_flight, None);
+        assert_eq!(cursor.ready(t0), None);
+        cursor.finish(2, 2);
+        assert_eq!(cursor.code, 0);
+
+        // A new sample after leaving works, and an older reply for request 2
+        // still cannot overwrite it.
+        cursor.moved(3.0, 4.0);
+        assert_eq!(cursor.ready(t0), Some((3.0, 4.0)));
+        cursor.sent(3, (3.0, 4.0), t0);
+        cursor.finish(2, 2);
+        assert_eq!(cursor.code, 0);
+        cursor.finish(3, 1);
+        assert_eq!(cursor.code, 1);
+
+        // Navigation resets to the arrow and re-queries the same position.
+        cursor.moved(50.0, 60.0);
+        cursor.sent(4, (50.0, 60.0), t0);
+        cursor.navigate();
+        assert_eq!(cursor.code, 0);
+        assert_eq!(cursor.in_flight, None);
+        cursor.finish(4, 2);
+        assert_eq!(cursor.code, 0);
+        assert_eq!(cursor.ready(t0), Some((50.0, 60.0)));
+
+        // A load event also refreshes a still-hovering pointer, while a
+        // leave followed by navigation has nothing to re-query.
+        cursor.sent(5, (50.0, 60.0), t0);
+        cursor.navigate();
+        assert_eq!(cursor.ready(t0), Some((50.0, 60.0)));
+        cursor.leave();
+        cursor.navigate();
+        assert_eq!(cursor.ready(t0), None);
+    }
+
+    #[test]
+    fn cursor_state_handles_failed_evaluations() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(1.0, 2.0);
+        cursor.sent(7, (1.0, 2.0), t0);
+        cursor.finish(7, 2);
+        assert_eq!(cursor.code, 2);
+
+        cursor.moved(3.0, 4.0);
+        cursor.sent(8, (3.0, 4.0), t0);
+        // A failure for another id is ignored; the matching one resets the
+        // arrow and unblocks the next query.
+        cursor.failed(99);
+        assert_eq!(cursor.code, 2);
+        assert_eq!(cursor.in_flight, Some(8));
+        cursor.failed(8);
+        assert_eq!(cursor.code, 0);
+        assert_eq!(cursor.in_flight, None);
     }
 }

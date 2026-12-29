@@ -1,0 +1,273 @@
+namespace blood_desktop
+
+// DevTools docking geometry for the Blood UI shell.
+//
+// The Rust controller owns the embedded devtools window and exposes:
+//   Controller.value(25): 0 closed (or hidden on a background tab), 1 right, 2 bottom
+//   Controller.value(26): preferred side (1 right, 2 bottom), even while closed
+//   Controller.dock(parent_hwnd, x, y, w, h): physical client rectangle, zero hides
+//   Controller.hwnd(): the native Blood frame HWND used as the pane parent
+//
+// The pane always lives inside the body, below the tab strip, toolbar and
+// optional bookmarks bar. The page and the existing library panel keep their
+// positions and are shortened only along the docked axis.
+//
+// Chromium reference (pinned 159.0.8154.113, commit
+// d5259508ce2741a8a95a777bc5322901f84ffbf2):
+// * chrome/browser/devtools/devtools_contents_resizing_strategy.cc:
+//     constexpr int kMinDevToolsWidth = 250;
+//     constexpr int kMinDevToolsHeight = 72;
+// * chrome/browser/devtools/devtools_window.cc (GetWidth/GetHeight):
+//     default docked size is one third of the container, clamped so the
+//     inspected page keeps a usable minimum (kMinContentsSize = 50).
+//
+// The divider is a 6 DIP Blood-drawn input target. It is not part of the
+// native pane rectangle, so the embedded HWND never covers the drag strip.
+
+const DOCK_NONE: u64 = 0
+const DOCK_RIGHT: u64 = 1
+const DOCK_BOTTOM: u64 = 2
+
+const DOCK_MIN_WIDTH: f32 = 250.0
+const DOCK_MIN_HEIGHT: f32 = 72.0
+const DOCK_MIN_PAGE: f32 = 50.0
+const DOCK_SPLITTER: f32 = 6.0
+
+const DOCK_CURSOR_WE: u64 = 3
+const DOCK_CURSOR_NS: u64 = 4
+
+struct DockLayout {
+    page: ui.Rect
+    library: ui.Rect
+    splitter: ui.Rect
+    pane: ui.Rect
+    side: u64
+    preferred: u64
+    cursor: u64
+}
+
+fn dock_zero_rect() -> ui.Rect {
+    ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// Normalize the preferred side reported by shell_value(26).
+fn dock_preferred(preferred: u64) -> u64 {
+    if preferred == DOCK_BOTTOM { DOCK_BOTTOM } else { DOCK_RIGHT }
+}
+
+// value(25) is 0 when closed or hidden on a background tab. value(26) is only
+// the remembered side for the next open; it never makes a closed dock visible.
+fn dock_side(open: u64, preferred: u64) -> u64 {
+    let _ = preferred;
+    if open == DOCK_RIGHT || open == DOCK_BOTTOM { open } else { DOCK_NONE }
+}
+
+// Divider resize cursor code for shell_split_cursor: 3 = WE, 4 = NS, 0 = off.
+fn dock_cursor(side: u64) -> u64 {
+    if side == DOCK_RIGHT { DOCK_CURSOR_WE } else if side == DOCK_BOTTOM { DOCK_CURSOR_NS } else { 0u64 }
+}
+
+fn dock_clamp_pane(available: f32, minimum: f32, requested: f32) -> f32 {
+    let max_pane = std.f32.max(0.0, available - DOCK_SPLITTER - DOCK_MIN_PAGE)
+    let min_pane = std.f32.min(minimum, max_pane)
+    std.num.clamp(requested, min_pane, max_pane)
+}
+
+fn dock_layout(width: f32, height: f32, header: f32, panel: u64, open: u64, preferred: u64,
+                right_width: f32, bottom_height: f32) -> DockLayout {
+    let side = dock_side(open, preferred)
+    let preferred_side = dock_preferred(preferred)
+    let body_h = std.f32.max(0.0, height - header)
+    let library_w: f32 = if panel > 0 { SIDE } else { 0.0 }
+    let page_w_closed = std.num.clamp(width - library_w, 1.0, 4096.0)
+    let body_h_capped = std.num.clamp(body_h, 1.0, 4096.0)
+    let library = if panel > 0 {
+        ui.Rect { x: width - SIDE, y: header, w: SIDE, h: body_h }
+    } else {
+        dock_zero_rect()
+    }
+    if side == DOCK_RIGHT {
+        let available = std.f32.max(0.0, width - library_w)
+        let wanted_w = if right_width > 0.0 { right_width } else { available / 3.0 }
+        let pane_w = dock_clamp_pane(available, DOCK_MIN_WIDTH, wanted_w)
+        let show = pane_w > 0.5 && body_h > 0.0
+        let actual_pane_w = if show { pane_w } else { 0.0 }
+        let actual_splitter_w = if show { DOCK_SPLITTER } else { 0.0 }
+        let page_w = std.f32.max(1.0, available - actual_splitter_w - actual_pane_w)
+        let pane_x = width - actual_pane_w
+        let splitter_x = pane_x - actual_splitter_w
+        let page = ui.Rect { x: 0.0, y: header, w: std.num.clamp(page_w, 1.0, 4096.0), h: body_h_capped }
+        let library_right = if panel > 0 {
+            ui.Rect { x: page_w, y: header, w: SIDE, h: body_h }
+        } else {
+            dock_zero_rect()
+        }
+        let splitter = if show {
+            ui.Rect { x: splitter_x, y: header, w: actual_splitter_w, h: body_h }
+        } else {
+            dock_zero_rect()
+        }
+        let pane = if show {
+            ui.Rect { x: pane_x, y: header, w: actual_pane_w, h: body_h }
+        } else {
+            dock_zero_rect()
+        }
+        return DockLayout { page, library: library_right, splitter, pane, side, preferred: preferred_side, cursor: dock_cursor(side) }
+    }
+    if side == DOCK_BOTTOM {
+        let wanted_h = if bottom_height > 0.0 { bottom_height } else { body_h / 3.0 }
+        let pane_h = dock_clamp_pane(body_h, DOCK_MIN_HEIGHT, wanted_h)
+        let show = pane_h > 0.5 && width > 0.0
+        let actual_pane_h = if show { pane_h } else { 0.0 }
+        let actual_splitter_h = if show { DOCK_SPLITTER } else { 0.0 }
+        let page_h = std.f32.max(1.0, body_h - actual_splitter_h - actual_pane_h)
+        let pane_y = header + body_h - actual_pane_h
+        let splitter_y = pane_y - actual_splitter_h
+        let page = ui.Rect { x: 0.0, y: header, w: page_w_closed, h: std.num.clamp(page_h, 1.0, 4096.0) }
+        let library_bottom = if panel > 0 {
+            ui.Rect { x: width - SIDE, y: header, w: SIDE, h: page_h }
+        } else {
+            dock_zero_rect()
+        }
+        let splitter = if show {
+            ui.Rect { x: 0.0, y: splitter_y, w: width, h: actual_splitter_h }
+        } else {
+            dock_zero_rect()
+        }
+        let pane = if show {
+            ui.Rect { x: 0.0, y: pane_y, w: width, h: actual_pane_h }
+        } else {
+            dock_zero_rect()
+        }
+        return DockLayout { page, library: library_bottom, splitter, pane, side, preferred: preferred_side, cursor: dock_cursor(side) }
+    }
+    DockLayout {
+        page: ui.Rect { x: 0.0, y: header, w: page_w_closed, h: body_h_capped }
+        library
+        splitter: dock_zero_rect()
+        pane: dock_zero_rect()
+        side
+        preferred: preferred_side
+        cursor: 0u64
+    }
+}
+
+// Effective draggable extent for a requested extent, after the same clamps
+// used by dock_layout. Drag state stores this so the pane stops at its minimum
+// or maximum instead of accumulating off-screen overshoot.
+fn dock_extent(width: f32, height: f32, header: f32, panel: u64, open: u64, preferred: u64,
+                requested: f32) -> f32 {
+    let side = dock_side(open, preferred)
+    if side == DOCK_RIGHT {
+        let library_w: f32 = if panel > 0 { SIDE } else { 0.0 }
+        return dock_clamp_pane(std.f32.max(0.0, width - library_w), DOCK_MIN_WIDTH, requested)
+    }
+    if side == DOCK_BOTTOM {
+        return dock_clamp_pane(std.f32.max(0.0, height - header), DOCK_MIN_HEIGHT, requested)
+    }
+    0.0
+}
+
+// The layout's splitter bounds, or a zero rect when the dock is closed or has
+// no room. Used for hit-testing and the native resize cursor.
+fn dock_splitter_rect(layout: DockLayout) -> ui.Rect {
+    if layout.side == DOCK_NONE || layout.splitter.w <= 0.0 || layout.splitter.h <= 0.0 {
+        return dock_zero_rect()
+    }
+    layout.splitter
+}
+
+fn dock_scale_edge(value: f32, dpi: u64) -> u64 {
+    if value <= 0.0 { return 0u64 }
+    let scale = if dpi == 0 { 1.0f32 } else { dpi.to_f32() / 96.0 }
+    std.f32.round(value * scale).to_u64()
+}
+
+// Physical Win32 client rectangle from logical Blood coordinates. Both edges
+// are rounded in physical pixels, so the native pane meets the Blood-drawn
+// splitter and page edge exactly at 125%/150%/175% DPI instead of drifting by
+// separately rounded width/height values. Zero size hides the native pane.
+fn dock_physical(x: f32, y: f32, width: f32, height: f32, dpi: u64) -> (u64, u64, u64, u64) {
+    if width <= 0.0 || height <= 0.0 { return (0u64, 0u64, 0u64, 0u64) }
+    let d = if dpi == 0 { 96u64 } else { dpi }
+    let left = dock_scale_edge(x, d)
+    let top = dock_scale_edge(y, d)
+    let right = dock_scale_edge(x + width, d)
+    let bottom = dock_scale_edge(y + height, d)
+    let w = if right > left { right - left } else { 0u64 }
+    let h = if bottom > top { bottom - top } else { 0u64 }
+    if w == 0 || h == 0 { (0u64, 0u64, 0u64, 0u64) } else { (left, top, w, h) }
+}
+
+// Physical rectangle for the native pane. Hidden/closing docks pass zero.
+fn dock_native_bounds(layout: DockLayout, dpi: u64, hidden: bool) -> (u64, u64, u64, u64) {
+    if hidden || layout.side == DOCK_NONE { return (0u64, 0u64, 0u64, 0u64) }
+    dock_physical(layout.pane.x, layout.pane.y, layout.pane.w, layout.pane.h, dpi)
+}
+
+test "closed dock preserves page and library dimensions" {
+    let layout = dock_layout(1120.0, 760.0, HEADER, 1, 0, DOCK_BOTTOM, 0.0, 0.0)
+    assert layout.side == DOCK_NONE && layout.preferred == DOCK_BOTTOM && layout.cursor == 0
+    assert layout.page.x == 0.0 && layout.page.y == HEADER && layout.page.w == 840.0 && layout.page.h == 674.0
+    assert layout.library.x == 840.0 && layout.library.y == HEADER && layout.library.w == SIDE && layout.library.h == 674.0
+    assert layout.pane.w == 0.0 && layout.splitter.w == 0.0
+}
+
+test "right dock sits below the toolbar to the right of page and library" {
+    let layout = dock_layout(1120.0, 760.0, HEADER, 1, DOCK_RIGHT, DOCK_RIGHT, 360.0, 0.0)
+    assert layout.side == DOCK_RIGHT && layout.cursor == DOCK_CURSOR_WE
+    assert layout.page.x == 0.0 && layout.page.y == HEADER && layout.page.h == 674.0
+    assert layout.library.x == layout.page.x + layout.page.w && layout.library.w == SIDE
+    assert layout.splitter.x == layout.library.x + layout.library.w && layout.splitter.w == DOCK_SPLITTER
+    assert layout.pane.x == layout.splitter.x + layout.splitter.w && layout.pane.w == 360.0
+    assert layout.pane.x + layout.pane.w == 1120.0 && layout.pane.y == HEADER && layout.pane.h == 674.0
+}
+
+test "bottom dock spans the body width below page and library" {
+    let layout = dock_layout(1120.0, 760.0, HEADER, 1, DOCK_BOTTOM, DOCK_RIGHT, 0.0, 220.0)
+    assert layout.side == DOCK_BOTTOM && layout.cursor == DOCK_CURSOR_NS
+    assert layout.page.w == 840.0 && layout.library.x == 840.0 && layout.library.w == SIDE
+    assert layout.page.y == HEADER && layout.page.h == 674.0 - DOCK_SPLITTER - 220.0
+    assert layout.library.h == layout.page.h
+    assert layout.splitter.y == layout.page.y + layout.page.h && layout.splitter.x == 0.0 && layout.splitter.w == 1120.0
+    assert layout.pane.y == layout.splitter.y + layout.splitter.h && layout.pane.h == 220.0
+    assert layout.pane.y + layout.pane.h == 760.0
+}
+
+test "dock clamps to Chromium minimums and keeps a page minimum" {
+    let small = dock_layout(1120.0, 760.0, HEADER, 0, DOCK_RIGHT, DOCK_RIGHT, 10.0, 0.0)
+    assert small.pane.w == DOCK_MIN_WIDTH
+    let tiny = dock_layout(1120.0, 760.0, HEADER, 0, DOCK_BOTTOM, DOCK_BOTTOM, 0.0, 10.0)
+    assert tiny.pane.h == DOCK_MIN_HEIGHT
+    let huge = dock_layout(1120.0, 760.0, HEADER, 0, DOCK_RIGHT, DOCK_RIGHT, 5000.0, 0.0)
+    assert huge.page.w == DOCK_MIN_PAGE
+    let huge_h = dock_layout(1120.0, 760.0, HEADER, 0, DOCK_BOTTOM, DOCK_BOTTOM, 0.0, 5000.0)
+    assert huge_h.page.h == DOCK_MIN_PAGE
+}
+
+test "dock at the minimum window keeps page, library and divider inside the client" {
+    // Right dock with a library at 500x320: the library leaves 220 DIP; the pane
+    // clamps to 164 so the page keeps its 50 DIP minimum.
+    let right = dock_layout(500.0, 320.0, HEADER, 1, DOCK_RIGHT, DOCK_RIGHT, 0.0, 0.0)
+    assert right.page.x == 0.0 && right.page.w == DOCK_MIN_PAGE && right.page.y == HEADER && right.page.h == 234.0
+    assert right.library.x == 50.0 && right.library.w == SIDE
+    assert right.splitter.x == 330.0 && right.splitter.w == DOCK_SPLITTER
+    assert right.pane.x == 336.0 && right.pane.w == 164.0 && right.pane.x + right.pane.w == 500.0
+    // Bottom dock with the bookmarks bar at 500x320: body 200, pane 72, page 122.
+    let bottom = dock_layout(500.0, 320.0, HEADER + BOOKMARK_BAR, 1, DOCK_BOTTOM, DOCK_BOTTOM, 0.0, 0.0)
+    assert bottom.page.h == 122.0 && bottom.library.h == 122.0
+    assert bottom.splitter.y == 242.0 && bottom.splitter.h == DOCK_SPLITTER
+    assert bottom.pane.y == 248.0 && bottom.pane.h == DOCK_MIN_HEIGHT && bottom.pane.y + bottom.pane.h == 320.0
+}
+
+test "dock physical bounds round scaled edges" {
+    let layout = dock_layout(1120.0, 760.0, HEADER, 0, DOCK_RIGHT, DOCK_RIGHT, 360.0, 0.0)
+    assert layout.pane.x == 760.0 && layout.pane.w == 360.0
+    let (x, y, w, h) = dock_native_bounds(layout, 144u64, false)
+    assert x == 1140u64 && y == 129u64 && w == 540u64 && h == 1011u64
+    let r = ui.Rect { x: 746.0, y: HEADER, w: 374.0, h: 674.0 }
+    let (rx, ry, rw, rh) = dock_physical(r.x, r.y, r.w, r.h, 144u64)
+    assert rx == 1119u64 && ry == 129u64 && rw == 561u64 && rh == 1011u64
+    assert dock_physical(0.0, 0.0, 0.0, 100.0, 144u64) == (0u64, 0u64, 0u64, 0u64)
+    assert dock_native_bounds(layout, 144u64, true) == (0u64, 0u64, 0u64, 0u64)
+}

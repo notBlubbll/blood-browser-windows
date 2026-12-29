@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["shell_*"]
         windows: Link {
-            c_sources: ["buttons.c"]
+            c_sources: ["buttons.c", "dcomp_layer.c"]
             lib_dirs: ["lib"]
             libs: ["blood_controller", "comctl32", "user32"]
         }

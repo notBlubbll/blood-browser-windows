@@ -2,6 +2,7 @@
 //! ABI. No windowing, rendering or input polling happens on the Rust side.
 mod browser;
 mod compositor;
+mod devtools;
 mod engine;
 mod icons;
 mod scrollbars;
@@ -12,9 +13,11 @@ use serde_json::json;
 use std::{cell::RefCell, fs::File, io::Write};
 
 struct Controller {
+    tools: devtools::Tools,
     browser: Browser,
     buttons: u8,
     dirty: bool,
+    cursor: u64,
     test: bool,
     plan: compositor::Plan,
     bars: scrollbars::Scrollbars,
@@ -42,12 +45,15 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
     let mut browser = Browser::new(url, move || wake(host));
     let metrics = scrollbars::metrics();
     browser.bar_metrics = Some(metrics);
+    let host_id = host;
     HOST.with(|host| {
         *host.borrow_mut() = Some(Controller {
+            tools: devtools::Tools::new(host_id, wake),
             browser,
             test,
             buttons: 0,
             dirty: true,
+            cursor: 0,
             plan: compositor::Plan::default(),
             bars: scrollbars::Scrollbars::new(metrics.2),
             background: 0xffffff,
@@ -61,6 +67,18 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
 #[no_mangle]
 pub extern "C" fn shell_stop() {
     HOST.with(|host| drop(host.borrow_mut().take()));
+}
+
+/// Receives the parent window handle and the physical client rectangle reserved
+/// for the embedded DevTools pane. Blood calls this before queued actions and
+/// whenever the layout changes; zero dimensions hide the pane.
+#[no_mangle]
+pub extern "C" fn shell_dock(parent_hwnd: u64, x: u64, y: u64, w: u64, h: u64) {
+    HOST.with(|host| {
+        let mut slot = host.borrow_mut();
+        let Some(c) = slot.as_mut() else { return };
+        c.tools.dock(&c.browser, parent_hwnd, [x, y, w, h]);
+    });
 }
 
 #[no_mangle]
@@ -87,6 +105,16 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
             c.plan.update(c.browser.frames, bitmap.size, damage);
         }
         let bars = c.bars.poll(&mut c.browser);
+        let picking = c.tools.picking;
+        c.dirty |= c.tools.poll(&c.browser);
+        if c.tools.picking != picking {
+            c.browser.cursor_leave();
+        }
+        let cursor = if c.tools.picking { 5 } else { c.browser.page_cursor() as u64 };
+        if cursor != c.cursor {
+            c.cursor = cursor;
+            c.dirty = true;
+        }
         (std::mem::take(&mut c.dirty) || events || bars) as u64
     })
 }
@@ -119,6 +147,18 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             18 => c.plan.release,
             19 => u64::from(c.background),
             20 => c.bars.marks.len() as u64,
+            21 => c.tools.picking as u64,
+            22..=23 => c.tools.rect.map_or(0, |rect| {
+                let i = (key as usize - 22) * 2;
+                u64::from(rect[i].to_bits()) | (u64::from(rect[i+1].to_bits()) << 32)
+            }),
+            24 => if c.tools.picking { 5 } else { b.page_cursor() as u64 },
+            25 => c.tools.open_side(b),
+            26 => c.tools.preferred_side(),
+            10000.. => b
+                .tabs
+                .get((key - 10000) as usize)
+                .map_or(0, |t| t.loading_phase()),
             200.. => c
                 .bars
                 .marks
@@ -253,19 +293,40 @@ pub unsafe extern "C" fn shell_action(
         let Some(c)=slot.as_mut() else {return};
         let b=&mut c.browser;
         c.dirty |= op<20;
+        if c.tools.picking && c.buttons == 0 {
+            match op {
+                20 => { c.tools.action(b, 17, x, y); return; }
+                22 => { c.tools.send(format!("hover {} {}", x as i32, y as i32)); return; }
+                31 => c.tools.send("hide".into()),
+                25 if arg == 27 => { c.tools.action(b, 18, x, y); b.cursor_leave(); c.cursor = 0; c.dirty = true; return; }
+                _ => {}
+            }
+        }
         match op {
+            14..=19 => {
+                let picking = c.tools.picking;
+                c.tools.action(b, op, x, y);
+                if c.tools.picking != picking {
+                    b.cursor_leave();
+                }
+                let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
+                if cursor != c.cursor {
+                    c.cursor = cursor;
+                    c.dirty = true;
+                }
+            }
             1=>b.new_tab(&home()),
             2=>b.activate(arg as usize),
             3=>b.close(arg as usize),
             4=>b.history_move(-1),
             5=>b.history_move(1),
-            6=>{b.command("Page.reload",json!({}));},
+            6=>b.reload(),
             7=>if let Some(url)=destination(text){b.go(&url)}else{b.warn("Enter an HTTP or HTTPS address without credentials.")},
             8=>b.star(),
             9=>b.go(&home()),
             10 => b.background_tab(text),
             11 => b.cancel_context(),
-            13 => { b.command("Page.stopLoading", json!({})); },
+            13 => b.stop_loading(),
             12 => if let Some(t) = b.tabs.get(arg as usize) {
                 let url = t.url.clone();
                 if url == "blood://newtab" { b.new_tab(&home()); }
@@ -275,6 +336,12 @@ pub unsafe extern "C" fn shell_action(
                 if op != 23 && c.buttons == 0 && c.bars.pointer(
                     if arg == 2 || arg == 4 { 22 } else { op }, [x, y], mods & 8 != 0
                 ) {
+                    b.cursor_leave();
+                    let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
+                    if cursor != c.cursor {
+                        c.cursor = cursor;
+                        c.dirty = true;
+                    }
                     return;
                 }
                 let (button, bit) = match op {
@@ -294,6 +361,18 @@ pub unsafe extern "C" fn shell_action(
                 b.command("Input.dispatchMouseEvent",json!({"type":kind,"x":x,"y":y,"deltaX":dx,"deltaY":dy,
                     "button":button,"buttons":c.buttons,
                     "clickCount":if bit == 0 {0} else {(arg >> 8).max(1)},"modifiers":mods}));
+                if op == 22 {
+                    if c.tools.picking {
+                        b.cursor_leave();
+                    } else {
+                        b.cursor_move(x, y);
+                    }
+                    let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
+                    if cursor != c.cursor {
+                        c.cursor = cursor;
+                        c.dirty = true;
+                    }
+                }
                 if op == 21 && bit == 2 {
                     if x >= 0. && y >= 0. { b.finish_context(); } else { b.cancel_context(); }
                 }
@@ -308,7 +387,19 @@ pub unsafe extern "C" fn shell_action(
                     "text":if op==25 && arg==13 {"\r"}else{""}}));
             }
             27=>b.copy(),
-            31 | 32 => { c.bars.pointer(op, [x, y], false); }
+            31 | 32 => {
+                b.cursor_leave();
+                c.bars.pointer(op, [x, y], false);
+                let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
+                if cursor != c.cursor {
+                    c.cursor = cursor;
+                    c.dirty = true;
+                }
+            }
+            33 => {
+                b.move_tab((arg & 0xffff_ffff) as usize, (arg >> 32) as usize);
+                c.dirty = true;
+            }
             90 if c.test=>b.evaluate_check("document.body.style.background==='blue' && document.querySelector('input').value==='Blood' && scrollY>0"),
             _=>{}
         }

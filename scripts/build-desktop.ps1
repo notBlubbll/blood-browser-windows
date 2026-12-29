@@ -31,6 +31,9 @@ try {
     Copy-Item "$BloodHome\THIRD-PARTY-NOTICES.md" "$target\Blood-THIRD-PARTY-NOTICES.md" -Force
     Copy-Item "$BloodHome\UNICODE-LICENSE.txt" "$target\Blood-UNICODE-LICENSE.txt" -Force
     $notices = [Text.StringBuilder]::new()
+    python "$PSScriptRoot\devtools.py" --build "$target\DevTools"
+    if ($LASTEXITCODE) { throw 'DevTools build failed' }
+    [void]$notices.AppendLine('Chrome DevTools frontend and Microsoft WebView2 SDK: see DevTools\ for DevTools-LICENSE, DevTools-THIRD-PARTY.txt, WebView2-LICENSE.txt and WebView2-NOTICE.txt.')
     [void]$notices.AppendLine([IO.File]::ReadAllText("$root\desktop\Spicy-Red-LICENSE.txt"))
     [void]$notices.AppendLine("Chromium 159.0.8154.113 - Windows frame and vector icons")
     foreach ($license in Get-ChildItem "$root\desktop\chromium\*LICENSE*" -File) {
@@ -67,6 +70,8 @@ try {
 } finally { Pop-Location }
 Copy-Item "$root\docs\desktop.md" $target -Force
 Copy-Item "$root\docs\chromium-frame.md" $target -Force
+Copy-Item "$root\docs\chromium-loading.md" $target -Force
+Copy-Item "$root\docs\chromium-tab-drag.md" $target -Force
 if ($Smoke) {
     $result = "$root\out\desktop-smoke.txt"
     if (Test-Path $result) { Remove-Item -LiteralPath $result }
@@ -83,6 +88,29 @@ if ($Smoke) {
 }
 $zip = "$root\out\blood-desktop-windows-x64.zip"
 $items = @($engine, 'blood-desktop.exe', 'revision.txt', 'SHA256SUMS-windows-x64', 'LICENSE', 'THIRD-PARTY.md', 'UNICODE-LICENSE.txt', 'Desktop-dependencies.txt', 'desktop.md')
-$items += @('chromium-frame.md', 'blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
+$items += @('chromium-frame.md', 'chromium-loading.md', 'chromium-tab-drag.md', 'blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
+$items += 'DevTools'
 Compress-Archive -LiteralPath @($items | ForEach-Object {Join-Path $target $_}) -DestinationPath $zip -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    $entries = @{}
+    foreach ($entry in $archive.Entries) { $entries[$entry.FullName.Replace('\', '/').TrimStart('/')] = $true }
+} finally { $archive.Dispose() }
+$required = @(
+    'DevTools/blood-devtools.exe',
+    'DevTools/Microsoft.Web.WebView2.Core.dll',
+    'DevTools/Microsoft.Web.WebView2.WinForms.dll',
+    'DevTools/WebView2Loader.dll',
+    'DevTools/frontend/devtools_app.html',
+    'DevTools/frontend/blood.js',
+    'DevTools/DevTools-LICENSE',
+    'DevTools/DevTools-THIRD-PARTY.txt',
+    'DevTools/WebView2-LICENSE.txt',
+    'DevTools/WebView2-NOTICE.txt'
+)
+$locked = (Get-Content -Raw "$root\desktop\devtools\resources.json") | ConvertFrom-Json
+$required += @($locked.PSObject.Properties.Name | Where-Object { $_ -ne 'webview2.nupkg' -and $_ -ne 'LICENSE' } | ForEach-Object { "DevTools/frontend/$_" })
+$missing = @($required | Where-Object { !$entries.ContainsKey($_.Replace('\', '/')) } | Sort-Object -Unique)
+if ($missing.Count) { throw "Desktop archive is missing: $($missing -join ', ')" }
 Get-FileHash $zip

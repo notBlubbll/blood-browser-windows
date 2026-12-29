@@ -1,6 +1,6 @@
 # Native Windows CDP
 
-The [Windows CDP patch](../patches/0002-windows-cdp.patch) enables `serve --cdp` in the upstream Windows CLI. The program runs natively on Windows x64. The build workflow compiles it on Linux. See the [verified build and Windows tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52372922971) for [upstream 658e97f](https://github.com/context-dot-dev/blood-browser/tree/658e97f65d88883c766573f0af973c47211acc61) and Blood 0.0.21.
+The [Windows CDP patch](../patches/0002-windows-cdp.patch) enables `serve --cdp` in the upstream Windows CLI. The program runs natively on Windows x64. The build workflow compiles it on Linux. The latest verified engine is [upstream 4d66cfb](https://github.com/context-dot-dev/blood-browser/tree/4d66cfb00b4dc40c9e0ac2b34c61bef052367d8b), verified by the successful [Windows engine build and Windows tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52555434136). That run verifies the engine build and tests; the Blood Desktop shell changes are separate and are not included in those results. Earlier, the [verified build and Windows tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52372922971) covered [upstream 658e97f](https://github.com/context-dot-dev/blood-browser/tree/658e97f65d88883c766573f0af973c47211acc61) and Blood 0.0.21.
 
 ## Operation
 

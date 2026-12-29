@@ -1,0 +1,617 @@
+/// Within-window tab dragging for the Blood UI shell.
+///
+/// Values follow Chromium 159 at d5259508ce2741a8a95a777bc5322901f84ffbf2 as recorded in
+/// docs/chromium-tab-drag.md: a strict Euclidean > 10 DIP drag start, a round(tab_width / 256
+/// * 16) DIP reorder gate, nearest ideal left edge with ties to the lower index, a 200 ms
+/// dragged-tab EASE_OUT settle and 200 ms EASE_IN_OUT sibling slides.
+namespace blood_desktop
+
+/// First tab slot's left edge: 6 DIP row padding + 28 DIP tab-list button + 6 DIP gap.
+pub const TAB_STRIP_LEFT: f32 = 40.0
+/// Gap after each tab in the Blood strip layout.
+pub const TAB_GAP: f32 = 6.0
+
+/// Chromium `TabDragController::CanStartDrag`: strictly greater than 10 DIP.
+/// docs/chromium-tab-drag.md §1, §2.2 (tab_drag_controller.cc:1062-1070).
+pub const TAB_DRAG_THRESHOLD: f32 = 10.0
+/// Chromium `kHorizontalMoveThreshold`: 16 DIP at the 256 DIP standard tab width.
+/// docs/chromium-tab-drag.md §3.2, §4.2 (dragging_tabs_session.cc:89-104).
+pub const TAB_REORDER_THRESHOLD: f32 = 16.0
+/// Chromium `TabStyle::GetStandardWidth`: 232 + 2 * 12 = 256 DIP.
+/// docs/chromium-tab-drag.md §1 (tab_style.cc:27-47).
+pub const TAB_STANDARD_WIDTH: f32 = 256.0
+/// Chromium BoundsAnimator default and TabCollectionAnimatingLayoutManager duration.
+/// docs/chromium-tab-drag.md §1, §9.18.
+pub const TAB_ANIMATION_MS: u64 = 200
+/// Animation duration in nanoseconds; progress is derived from monotonic elapsed time,
+/// never from the number of timer callbacks.
+pub const TAB_ANIMATION_NS: u64 = 200_000_000
+/// Timer cadence for producing animation frames. A late timer skips ahead by elapsed time.
+pub const TAB_ANIM_TICK_MS: i64 = 10
+
+pub const TAB_INPUT_DOWN: u64 = 0
+pub const TAB_INPUT_MOVE: u64 = 1
+pub const TAB_INPUT_UP: u64 = 2
+pub const TAB_INPUT_CANCEL: u64 = 3
+pub const TAB_INPUT_ESCAPE: u64 = 4
+
+@derive(Eq, Show, Copy)
+pub enum TabDragPhase {
+    Idle
+    Pressed
+    Dragging
+    Settling
+}
+
+/// One tab strip layout. Shared with `main.blood` so input, drawing and insertion math all use
+/// the same visible range and widths.
+@derive(Eq, Show, Copy)
+pub struct TabStripGeometry {
+    pub first: u64
+    pub last: u64
+    pub visible: u64
+    pub selected_step: f32
+    pub step: f32
+}
+
+/// Actual tab strip geometry for a viewport width, active tab and caption flags.
+pub fn tab_strip_geometry(width: f32, active: u64, total: u64, caption_flags: u64) -> TabStripGeometry {
+    let fullscreen = (caption_flags & 64) != 0
+    let available = std.f32.max(38.0, width - 40.0 - 28.0 - 42.0 - (if fullscreen { 0.0 } else { 137.0 }))
+    let count = 1u64 + ((available - 38.0) / 14.0).to_u64()
+    let first = if active >= count { active - count + 1 } else { 0u64 }
+    let last = std.num.min(total, first + count)
+    let visible = std.num.max(1u64, last - first)
+    let selected_step = std.num.clamp(available / visible.to_f32(), 38.0, 238.0)
+    let step = std.f32.min(238.0, (available - selected_step) / std.num.max(1u64, visible - 1).to_f32())
+    TabStripGeometry { first, last, visible, selected_step, step }
+}
+
+/// Width of one tab body (the 6 DIP slot remainder is the strip gap).
+pub fn tab_width(g: TabStripGeometry, active: u64, i: u64) -> f32 {
+    (if i == active { g.selected_step } else { g.step }) - 6.0
+}
+
+/// One left-button / key event from a tab's `View.on_input` handler. Coordinates are absolute
+/// window DIPs reconstructed from the tab's presented rect, since captured moves are local to
+/// the (moving) tab.
+@derive(Copy, Eq, Show)
+pub struct TabPointer {
+    pub index: u64
+    pub kind: u64
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub time_ns: u64 = 0u64
+    pub viewport_w: f32 = 0.0
+    pub rect_x: f32 = 0.0
+    pub rect_y: f32 = 0.0
+    pub rect_w: f32 = 0.0
+    pub rect_h: f32 = 0.0
+    /// True when the pointer event came from the settling tab's floating ghost.
+    pub ghost: bool = false
+}
+
+/// State changes `main.blood` turns into shell actions.
+@derive(Copy, Eq, Show)
+pub struct TabDragOutcome {
+    pub select: Option<u64> = .None
+    pub reorder: Option<u64> = .None
+    pub settle: bool = false
+    pub cancelled: bool = false
+}
+
+/// Persistent tab-drag state.
+pub struct TabDrag {
+    pub phase: TabDragPhase = .Idle
+    /// Model index of the pressed tab (kept stable through the drag).
+    pub source: u64 = 0
+    /// Current destination index in the post-move model order.
+    pub destination: u64 = 0
+    pub total: u64 = 0
+    pub generation: u64 = 0
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub pointer_x: f32 = 0.0
+    pub pointer_y: f32 = 0.0
+    pub grab_dx: f32 = 0.0
+    pub grab_dy: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub viewport_w: f32 = 0.0
+    /// Cursor x of the last successful model reorder (Chromium's last_move_attached_context_loc_).
+    pub last_reorder_x: f32 = 0.0
+    /// Display permutation while dragging/settling (length == total).
+    pub order: Vec<u64> = []
+    /// Current visual offsets of the visible tabs left of the dragged gap, in strip order.
+    pub offsets: Vec<f32> = []
+    pub from_offsets: Vec<f32> = []
+    pub to_offsets: Vec<f32> = []
+    /// Monotonic start time of the sibling EASE_IN_OUT slide.
+    pub neighbor_start_ns: u64 = 0
+    pub neighbor_active: bool = false
+    /// Dragged-tab ghost settle, 200 ms quadratic EASE_OUT.
+    pub ghost_from: f32 = 0.0
+    pub ghost_to: f32 = 0.0
+    pub ghost_x: f32 = 0.0
+    /// Monotonic start time of the dragged-tab EASE_OUT settle.
+    pub ghost_start_ns: u64 = 0
+    pub ghost_active: bool = false
+    /// Incremented on every retarget so stale timers are ignored.
+    pub anim_seq: u64 = 0
+    /// True when the current press began on the settling ghost (keeps that node mounted
+    /// as the pointer-capture target until release).
+    pub on_ghost: bool = false
+}
+
+/// Chromium Tween::EASE_OUT at 200 ms: `1 - (1 - t)^2`.
+/// docs/chromium-tab-drag.md §1 (tween.cc:71-72).
+pub fn tab_drag_ease_out(t: f32) -> f32 {
+    let u = std.num.clamp(t, 0.0, 1.0)
+    1.0 - (1.0 - u) * (1.0 - u)
+}
+
+/// Chromium Tween::EASE_IN_OUT at 200 ms: `2t^2` then `1 - 2(1 - t)^2`.
+/// docs/chromium-tab-drag.md §1 (tween.cc:42-45).
+pub fn tab_drag_ease_in_out(t: f32) -> f32 {
+    let u = std.num.clamp(t, 0.0, 1.0)
+    if u < 0.5 { 2.0 * u * u } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - u) }
+}
+
+/// Progress in `[0, 1]` of the 200 ms animation that started at `start_ns`.
+pub fn tab_drag_progress(now_ns: u64, start_ns: u64) -> f32 {
+    if now_ns <= start_ns { return 0.0 }
+    let elapsed = now_ns - start_ns
+    if elapsed >= TAB_ANIMATION_NS { return 1.0 }
+    (elapsed.to_f64() / TAB_ANIMATION_NS.to_f64()).to_f32()
+}
+
+/// Target visual offsets: tabs at or after `destination` shift right by the dragged
+/// tab's slot so the strip shows the drop gap at `destination`.
+pub fn tab_drag_offsets(d: TabDrag, active: u64, total: u64, caption_flags: u64, destination: u64) -> Vec<f32> {
+    let g = tab_strip_geometry(d.viewport_w, active, total, caption_flags)
+    let result: Vec<f32> = []
+    if d.source < g.first || d.source >= g.last { return result }
+    let n = g.last - g.first - 1u64
+    let dest_local = std.num.clamp(destination - g.first, 0u64, n)
+    let slot = d.width + TAB_GAP
+    for q in 0..n {
+        result.push(if q >= dest_local { slot } else { 0.0 })
+    }
+    result
+}
+
+/// Places the offsets directly at `destination` (used when the drag begins).
+pub fn tab_drag_snap_offsets(mut d: TabDrag, active: u64, total: u64, caption_flags: u64, destination: u64) {
+    let target = tab_drag_offsets(d, active, total, caption_flags, destination)
+    let copy: Vec<f32> = []
+    for q in 0..target.len() { copy.push(target[q]) }
+    d.offsets = copy
+    d.from_offsets = target
+    d.to_offsets = []
+    d.neighbor_active = false
+}
+
+/// Starts (or retargets) the 200 ms EASE_IN_OUT slide of the non-dragged tabs.
+/// `now_ns` is the monotonic frame clock, never a callback count.
+pub fn tab_drag_animate_offsets(mut d: TabDrag, active: u64, total: u64, caption_flags: u64, now_ns: u64) -> bool {
+    let target = tab_drag_offsets(d, active, total, caption_flags, d.destination)
+    let from: Vec<f32> = []
+    for q in 0..target.len() {
+        from.push(if q < d.offsets.len() { d.offsets[q] } else { 0.0 })
+    }
+    let differs = for q in 0..target.len() {
+        if (target[q] - from[q]).abs() > 0.001 { break true }
+    } else { false }
+    d.from_offsets = from
+    d.to_offsets = target
+    d.offsets.clear()
+    for q in 0..d.from_offsets.len() { d.offsets.push(d.from_offsets[q]) }
+    d.neighbor_start_ns = now_ns
+    d.neighbor_active = differs
+    if !differs {
+        d.offsets.clear()
+        for q in 0..d.to_offsets.len() { d.offsets.push(d.to_offsets[q]) }
+    }
+    d.anim_seq = d.anim_seq.wrapping_add(1u64)
+    differs || d.ghost_active
+}
+
+/// Starts the 200 ms quadratic EASE_OUT settle of the dragged ghost toward its final
+/// slot and, when needed, the sibling slide toward the destination layout.
+pub fn tab_drag_begin_settle(mut d: TabDrag, active: u64, total: u64, caption_flags: u64, now_ns: u64) -> bool {
+    let max_left = std.f32.max(0.0, d.viewport_w - d.width)
+    d.ghost_from = std.num.clamp(d.pointer_x - d.grab_dx, 0.0, max_left)
+    d.ghost_to = tab_drag_left(d, active, total, caption_flags, d.source)
+    d.ghost_x = d.ghost_from
+    d.ghost_start_ns = now_ns
+    d.ghost_active = true
+    let _ = tab_drag_animate_offsets(mut d, active, total, caption_flags, now_ns)
+    true
+}
+
+/// Samples both animations at monotonic time `now_ns`. Returns true while either
+/// animation still has part of its 200 ms span left.
+pub fn tab_drag_advance(mut d: TabDrag, now_ns: u64) -> bool {
+    if d.neighbor_active {
+        let t = tab_drag_progress(now_ns, d.neighbor_start_ns)
+        let e = tab_drag_ease_in_out(t)
+        for q in 0..d.offsets.len() {
+            let a = if q < d.from_offsets.len() { d.from_offsets[q] } else { 0.0 }
+            let b = if q < d.to_offsets.len() { d.to_offsets[q] } else { a }
+            d.offsets[q] = a + (b - a) * e
+        }
+        if t >= 1.0 {
+            d.offsets.clear()
+            for q in 0..d.to_offsets.len() { d.offsets.push(d.to_offsets[q]) }
+            d.neighbor_active = false
+        }
+    }
+    if d.ghost_active {
+        let t = tab_drag_progress(now_ns, d.ghost_start_ns)
+        let e = tab_drag_ease_out(t)
+        d.ghost_x = d.ghost_from + (d.ghost_to - d.ghost_from) * e
+        if t >= 1.0 {
+            d.ghost_x = d.ghost_to
+            d.ghost_active = false
+        }
+    }
+    d.neighbor_active || d.ghost_active
+}
+
+/// Completes the settle once both animations have reached their monotonic 200 ms endpoint.
+pub fn tab_drag_finish(mut d: TabDrag) {
+    if d.phase is .Settling && !d.neighbor_active && !d.ghost_active {
+        d.phase = TabDragPhase.Idle
+        d.offsets = []
+        d.from_offsets = []
+        d.to_offsets = []
+        d.order = []
+        d.on_ghost = false
+    }
+}
+
+pub fn tab_drag_showing(d: TabDrag) -> bool {
+    match d.phase {
+        .Dragging | .Settling => true
+        // A press that began on the settling ghost must keep the ghost node mounted so
+        // pointer capture is not lost before the 10 DIP threshold is crossed.
+        .Pressed => d.on_ghost
+        _ => false
+    }
+}
+
+pub fn tab_drag_dragging(d: TabDrag) -> bool {
+    match d.phase {
+        .Dragging | .Pressed => true
+        _ => false
+    }
+}
+
+pub fn tab_drag_settling(d: TabDrag) -> bool {
+    match d.phase {
+        .Settling => true
+        _ => false
+    }
+}
+
+/// The tab shown at `slot` in the current display permutation.
+pub fn tab_drag_tab_at(d: TabDrag, slot: u64, total: u64) -> u64 {
+    if d.order.len() == total && slot < d.order.len() { d.order[slot] } else { slot }
+}
+
+/// Left edge of `target` in the current display permutation and metrics.
+pub fn tab_drag_left(d: TabDrag, active: u64, total: u64, caption_flags: u64, target: u64) -> f32 {
+    let g = tab_strip_geometry(d.viewport_w, active, total, caption_flags)
+    let x = TAB_STRIP_LEFT
+    for slot in g.first..g.last {
+        let idx = tab_drag_tab_at(d, slot, total)
+        if idx == target { return x }
+        x += tab_width(g, active, idx) + TAB_GAP
+    }
+    x
+}
+
+/// Left edge of the dragged tab's ghost while it follows the cursor.
+pub fn tab_drag_ghost_left(d: TabDrag) -> f32 {
+    let max_left = std.f32.max(0.0, d.viewport_w - d.width)
+    std.num.clamp(d.pointer_x - d.grab_dx, 0.0, max_left)
+}
+
+/// The order with `source` moved to `insert_at` (position in the result without `source`).
+priv fn reorder(order: Vec<u64>, source: u64, insert_at: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let placed = false
+    let pos = 0u64
+    for idx in order {
+        if idx == source { continue }
+        if !placed && pos == insert_at {
+            result.push(source)
+            placed = true
+        }
+        result.push(idx)
+        pos += 1u64
+    }
+    if !placed { result.push(source) }
+    result
+}
+
+/// Nearest ideal left edge over the remaining visible tabs, ties to the lower index
+/// (docs/chromium-tab-drag.md §5.2, tab_strip.cc:986-1049).
+priv fn insertion(d: TabDrag, active: u64, total: u64, caption_flags: u64) -> (u64, u64) {
+    let g = tab_strip_geometry(d.viewport_w, active, total, caption_flags)
+    let remaining: Vec<u64> = []
+    for slot in 0..d.order.len() {
+        let idx = d.order[slot]
+        if idx != d.source && slot >= g.first && slot < g.last { remaining.push(idx) }
+    }
+    let dragged_left = tab_drag_ghost_left(d)
+    let best_k = 0u64
+    let best_distance = std.f32.INFINITY
+    let x = TAB_STRIP_LEFT
+    for k in 0..=remaining.len() {
+        let distance = (dragged_left - x).abs()
+        if distance < best_distance {
+            best_distance = distance
+            best_k = k
+        }
+        if k < remaining.len() { x += tab_width(g, active, remaining[k]) + TAB_GAP }
+    }
+    let gate_tab = if remaining.is_empty() { d.source }
+        else if best_k < remaining.len() { remaining[best_k] }
+        else { remaining[remaining.len() - 1u64] }
+    (best_k, gate_tab)
+}
+
+/// Applies one pointer/key event. Mutates only `d`; `main.blood` applies the returned actions.
+pub fn tab_drag_pointer(mut d: TabDrag, move p: TabPointer, active: u64, total: u64, caption_flags: u64) -> TabDragOutcome {
+    let out = TabDragOutcome {}
+    match p.kind {
+        TAB_INPUT_DOWN => {
+            let was_settling = d.phase is .Settling
+            // Finish any in-flight settle immediately; its timers become stale because
+            // both generation and anim_seq advance below.
+            if was_settling {
+                d.offsets.clear()
+                for q in 0..d.to_offsets.len() { d.offsets.push(d.to_offsets[q]) }
+            } else {
+                d.offsets.clear()
+            }
+            d.generation = d.generation.wrapping_add(1u64)
+            d.anim_seq = d.anim_seq.wrapping_add(1u64)
+            d.phase = TabDragPhase.Pressed
+            d.on_ghost = p.ghost
+            d.source = p.index
+            d.destination = p.index
+            d.total = total
+            d.press_x = p.x
+            d.press_y = p.y
+            d.pointer_x = p.x
+            d.pointer_y = p.y
+            d.grab_dx = p.x - p.rect_x
+            d.grab_dy = p.y - p.rect_y
+            d.width = p.rect_w
+            d.height = p.rect_h
+            d.viewport_w = p.viewport_w
+            d.last_reorder_x = p.x
+            d.order.clear()
+            for i in 0..total { d.order.push(i) }
+            d.from_offsets.clear()
+            d.to_offsets.clear()
+            d.neighbor_active = false
+            d.neighbor_start_ns = 0u64
+            d.ghost_active = false
+            d.ghost_start_ns = 0u64
+        }
+        TAB_INPUT_MOVE => {
+            if d.phase is .Pressed {
+                let dx = p.x - d.press_x
+                let dy = p.y - d.press_y
+                // Strict Euclidean > 10 DIP; squared compare avoids sqrt.
+                if dx * dx + dy * dy > TAB_DRAG_THRESHOLD * TAB_DRAG_THRESHOLD {
+                    d.phase = TabDragPhase.Dragging
+                    d.pointer_x = p.x
+                    d.pointer_y = p.y
+                    let (best_k, _) = insertion(d, active, total, caption_flags)
+                    let g = tab_strip_geometry(d.viewport_w, active, total, caption_flags)
+                    let insert_at = g.first + best_k
+                    if insert_at != d.source {
+                        d.order = reorder(d.order, d.source, insert_at)
+                        d.destination = insert_at
+                        d.last_reorder_x = p.x
+                    }
+                }
+            } else if d.phase is .Dragging {
+                d.pointer_x = p.x
+                d.pointer_y = p.y
+                let (best_k, gate_tab) = insertion(d, active, total, caption_flags)
+                let g = tab_strip_geometry(d.viewport_w, active, total, caption_flags)
+                let insert_at = g.first + best_k
+                // Chromium's 16 DIP base threshold scaled by the proposed tab's width.
+                let gate = ((tab_width(g, active, gate_tab) / TAB_STANDARD_WIDTH) * TAB_REORDER_THRESHOLD + 0.5).floor()
+                if (p.x - d.last_reorder_x).abs() > gate && insert_at != d.destination {
+                    d.order = reorder(d.order, d.source, insert_at)
+                    d.destination = insert_at
+                    d.last_reorder_x = p.x
+                }
+            }
+        }
+        TAB_INPUT_UP => {
+            if p.rect_w > 0.0 {
+                d.pointer_x = p.x
+                d.pointer_y = p.y
+            }
+            if d.phase is .Dragging {
+                d.phase = TabDragPhase.Settling
+                d.on_ghost = false
+                out.settle = true
+                if d.destination != d.source {
+                    out.reorder = .Some(d.source | (d.destination << 32))
+                }
+            } else if d.phase is .Pressed {
+                d.phase = TabDragPhase.Idle
+                d.on_ghost = false
+                d.order.clear()
+                d.offsets.clear()
+                d.from_offsets.clear()
+                d.to_offsets.clear()
+                out.select = .Some(p.index)
+            }
+        }
+        TAB_INPUT_CANCEL | TAB_INPUT_ESCAPE => {
+            if d.phase is .Dragging {
+                d.phase = TabDragPhase.Settling
+                d.destination = d.source
+                d.on_ghost = false
+                d.order.clear()
+                for i in 0..d.total { d.order.push(i) }
+                out.settle = true
+                out.cancelled = true
+            } else if d.phase is .Pressed {
+                d.phase = TabDragPhase.Idle
+                d.on_ghost = false
+                d.order.clear()
+                d.offsets.clear()
+                d.from_offsets.clear()
+                d.to_offsets.clear()
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Abandons any drag without a shell reorder action (tab count changed, etc).
+pub fn tab_drag_abort(mut d: TabDrag) {
+    d.phase = TabDragPhase.Idle
+    d.order = []
+    d.offsets = []
+    d.from_offsets = []
+    d.to_offsets = []
+    d.neighbor_active = false
+    d.ghost_active = false
+    d.on_ghost = false
+    d.destination = d.source
+    d.anim_seq = d.anim_seq.wrapping_add(1u64)
+    d.generation = d.generation.wrapping_add(1u64)
+}
+
+/// The controller order permutation represented by `d.order` has arrived. Switch the
+/// display permutation back to identity and move the hidden/ghost tab to its new model index.
+pub fn tab_drag_reconciled(mut d: TabDrag) {
+    d.order = []
+    d.source = d.destination
+}
+
+test "tab drag easing, geometry and threshold math match Chromium 159" {
+    assert TAB_DRAG_THRESHOLD == 10.0 && TAB_REORDER_THRESHOLD == 16.0 && TAB_STANDARD_WIDTH == 256.0
+    assert TAB_ANIMATION_MS == 200 && TAB_ANIMATION_NS == 200_000_000 && TAB_ANIM_TICK_MS == 10
+    assert tab_drag_ease_out(0.0) == 0.0 && tab_drag_ease_out(1.0) == 1.0
+    assert (tab_drag_ease_out(0.5) - 0.75).abs() < 0.0001
+    assert (tab_drag_ease_in_out(0.25) - 0.125).abs() < 0.0001
+    assert (tab_drag_ease_in_out(0.75) - 0.875).abs() < 0.0001
+    assert tab_drag_progress(1_000_000_000u64, 1_000_000_000u64) == 0.0
+    assert (tab_drag_progress(1_100_000_000u64, 1_000_000_000u64) - 0.5).abs() < 0.0001
+    assert tab_drag_progress(1_300_000_000u64, 1_000_000_000u64) == 1.0
+    let g = tab_strip_geometry(1120.0, 0, 3, 0)
+    assert g.first == 0 && g.last == 3 && g.selected_step == 238.0 && g.step == 238.0
+    assert tab_width(g, 0, 0) == 232.0
+    let d = TabDrag {}
+    assert d.phase is .Idle
+}
+
+test "tab drag pointer requires strict > 10 DIP and computes insertion offsets" {
+    let d = TabDrag {}
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_DOWN,
+        x: 156.0, y: 20.0, viewport_w: 1120.0, rect_x: 40.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    assert d.phase is .Pressed
+    // Exactly 10 DIP: strict comparison keeps the drag pending.
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 166.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    assert d.phase is .Pressed
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 400.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    assert d.phase is .Dragging && d.destination == 1
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 632.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    assert d.destination == 2
+    let target = tab_drag_offsets(d, 0, 3, 0, 2)
+    assert target.len() == 2 && target[0] == 0.0 && target[1] == 0.0
+    let old = tab_drag_offsets(d, 0, 3, 0, 0)
+    assert old.len() == 2 && old[0] == 238.0 && old[1] == 238.0
+    let out = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_ESCAPE, viewport_w: 1120.0 }, 0, 3, 0)
+    assert out.cancelled && out.settle && out.reorder is .None
+    assert d.phase is .Settling && d.destination == 0
+}
+
+test "tab drag progress follows elapsed monotonic time, not callback count" {
+    let d = TabDrag {}
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_DOWN,
+        x: 156.0, y: 20.0, viewport_w: 1120.0, rect_x: 40.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 632.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    assert d.phase is .Dragging && d.destination == 2
+    tab_drag_snap_offsets(mut d, 0, 3, 0, 0)
+    let _ = tab_drag_animate_offsets(mut d, 0, 3, 0, 1_000_000_000u64)
+    assert d.neighbor_active && d.offsets[0] == 238.0
+    // At +100 ms EASE_IN_OUT(0.5) = 0.5: halfway from 238 to 0.
+    let active = tab_drag_advance(mut d, 1_100_000_000u64)
+    assert active && d.neighbor_active && (d.offsets[0] - 119.0).abs() < 0.001
+    // A single late callback at +350 ms completes the slide.
+    let active2 = tab_drag_advance(mut d, 1_350_000_000u64)
+    assert !active2 && !d.neighbor_active && d.offsets[0] == 0.0
+    let out = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_UP, x: 690.0, y: 20.0,
+        viewport_w: 1120.0, rect_x: 516.0, rect_w: 232.0, rect_h: 40.0 }, 0, 3, 0)
+    assert out.settle && out.reorder is .Some(8589934592u64)
+    let _ = tab_drag_begin_settle(mut d, 0, 3, 0, 2_000_000_000u64)
+    let from = d.ghost_from
+    let to = d.ghost_to
+    assert d.ghost_active && d.ghost_from == 574.0 && d.ghost_to == 516.0
+    // At +100 ms EASE_OUT(0.5) = 0.75.
+    let moving = tab_drag_advance(mut d, 2_100_000_000u64)
+    assert moving && d.ghost_active
+    assert (d.ghost_x - (from + (to - from) * 0.75)).abs() < 0.001
+    let moving2 = tab_drag_advance(mut d, 2_250_000_000u64)
+    assert !moving2 && !d.ghost_active && d.ghost_x == to
+}
+
+test "a press during settlement finishes the old motion and is not swallowed" {
+    let d = TabDrag {}
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_DOWN,
+        x: 156.0, y: 20.0, viewport_w: 1120.0, rect_x: 40.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 632.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 0, kind: TAB_INPUT_UP, x: 690.0, y: 20.0,
+        viewport_w: 1120.0, rect_x: 516.0, rect_w: 232.0, rect_h: 40.0 }, 0, 3, 0)
+    let _ = tab_drag_begin_settle(mut d, 0, 3, 0, 1_000_000_000u64)
+    assert d.phase is .Settling && d.ghost_active
+    // Pressing a sibling tab during settlement ends the old animation and becomes a new press.
+    let _ = tab_drag_pointer(mut d, TabPointer { index: 1, kind: TAB_INPUT_DOWN,
+        x: 394.0, y: 20.0, viewport_w: 1120.0, rect_x: 278.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    assert d.phase is .Pressed && d.source == 1 && d.destination == 1
+    assert !d.ghost_active && !d.neighbor_active
+    let up = tab_drag_pointer(mut d, TabPointer { index: 1, kind: TAB_INPUT_UP, x: 394.0, y: 20.0,
+        viewport_w: 1120.0, rect_x: 278.0, rect_w: 232.0, rect_h: 40.0 }, 0, 3, 0)
+    assert up.select is .Some(1) && up.reorder is .None && d.phase is .Idle
+    // Pressing the settling ghost itself keeps the ghost as the capture target and allows a new drag.
+    let d2 = TabDrag {}
+    let _ = tab_drag_pointer(mut d2, TabPointer { index: 0, kind: TAB_INPUT_DOWN,
+        x: 156.0, y: 20.0, viewport_w: 1120.0, rect_x: 40.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    let _ = tab_drag_pointer(mut d2, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 632.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    let _ = tab_drag_pointer(mut d2, TabPointer { index: 0, kind: TAB_INPUT_UP, x: 690.0, y: 20.0,
+        viewport_w: 1120.0, rect_x: 516.0, rect_w: 232.0, rect_h: 40.0 }, 0, 3, 0)
+    let _ = tab_drag_begin_settle(mut d2, 0, 3, 0, 1_000_000_000u64)
+    let _ = tab_drag_pointer(mut d2, TabPointer { index: 0, kind: TAB_INPUT_DOWN, ghost: true,
+        x: 574.0, y: 20.0, viewport_w: 1120.0, rect_x: 574.0, rect_y: 0.0, rect_w: 232.0, rect_h: 40.0 },
+        0, 3, 0)
+    assert d2.phase is .Pressed && d2.on_ghost && tab_drag_showing(d2)
+    assert d2.destination == 0 && !d2.ghost_active
+    let _ = tab_drag_pointer(mut d2, TabPointer { index: 0, kind: TAB_INPUT_MOVE,
+        x: 620.0, y: 20.0, viewport_w: 1120.0 }, 0, 3, 0)
+    assert d2.phase is .Dragging
+}

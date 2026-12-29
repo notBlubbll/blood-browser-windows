@@ -48,11 +48,26 @@ static struct {
 // normal down/up clicks against the system double-click time and distance.
 // Single-click caret placement and drag selection stay with pkg/ui.
 static struct {
-    RECT rect; // physical client pixels
+    RECT rect; // physical client pixels: full 28-DIP field for double clicks
+    RECT cursor; // physical client pixels: centered 24-DIP I-beam text area
     BOOL tracking, second, pending;
     POINT down;
     DWORD down_time;
 } address;
+
+// The page's cursor is updated from the browser's pointer state on every UI
+// turn. Rects are physical client pixels; code 0 is the default arrow.
+static struct {
+    RECT rect;
+    uint64_t code;
+} page;
+
+// Draggable pane divider cursor. Rects are physical client pixels; code 3 is
+// horizontal resize (WE), 4 is vertical resize (NS), and 0 turns it off.
+static struct {
+    RECT rect;
+    uint64_t code;
+} split;
 
 static void address_down(HWND w, LPARAM lp) {
     POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -79,6 +94,54 @@ static BOOL address_move(HWND w, LPARAM lp, BOOL up) {
     address.tracking = FALSE;
     address.pending = !address.second;
     return address.second;
+}
+
+static int frame_hit(HWND w, LPARAM lp);
+
+// Chromium/Blink cursor codes carried over shell_value(24).
+static LPCWSTR page_cursor_id(uint64_t code) {
+    switch (code) {
+    case 1: return (LPCWSTR)IDC_IBEAM;
+    case 2: return (LPCWSTR)IDC_HAND;
+    case 3: return (LPCWSTR)IDC_SIZEWE;
+    case 4: return (LPCWSTR)IDC_SIZENS;
+    case 5: return (LPCWSTR)IDC_CROSS;
+    case 6: return (LPCWSTR)IDC_WAIT;
+    case 7: return (LPCWSTR)IDC_NO;
+    case 8: return (LPCWSTR)IDC_SIZEALL;
+    case 9: return (LPCWSTR)IDC_SIZENWSE;
+    case 10: return (LPCWSTR)IDC_SIZENESW;
+    case 11: return (LPCWSTR)IDC_HELP;
+    case 12: return (LPCWSTR)IDC_APPSTARTING;
+    default: return (LPCWSTR)IDC_ARROW;
+    }
+}
+
+// Chromium's Windows cursor rule: the address field gets the real system
+// I-beam, the page uses its current cursor code, and tabs/toolbar icons get
+// the standard arrow. Nonclient hit codes keep the system's resize and caption
+// cursors. Never override another window's cursor or the cursor chosen at the
+// start of a drag capture.
+static void refresh_cursor(HWND w) {
+    if (GetCapture()) return;
+    POINT p;
+    if (!GetCursorPos(&p)) return;
+    const POINT screen = p;
+    HWND under = WindowFromPoint(screen);
+    // Never override the cursor of an embedded child HWND (e.g. DevTools).
+    if (under != w) return;
+    if ((GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) &&
+        frame_hit(w, MAKELPARAM(screen.x, screen.y)) != HTCLIENT)
+        return;
+    if (!ScreenToClient(w, &p)) return;
+    RECT client;
+    if (!GetClientRect(w, &client) || !PtInRect(&client, p)) return;
+    LPCWSTR id = (LPCWSTR)IDC_ARROW;
+    if (PtInRect(&address.cursor, p)) id = (LPCWSTR)IDC_IBEAM;
+    else if (split.code && PtInRect(&split.rect, p))
+        id = split.code == 3 ? (LPCWSTR)IDC_SIZEWE : (LPCWSTR)IDC_SIZENS;
+    else if (PtInRect(&page.rect, p)) id = page_cursor_id(page.code);
+    SetCursor(LoadCursorW(NULL, id));
 }
 
 static BOOL place(HWND w, RECT r) {
@@ -235,6 +298,14 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
     case WM_NCHITTEST:
         if (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) return frame_hit(w, lp);
         return HTCLIENT;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) != HTCLIENT) return DefSubclassProc(w, msg, wp, lp);
+        // Capture (address selection, right/middle drag, border resize) owns
+        // the cursor until it ends; do not change it, especially outside the
+        // window. Otherwise apply the client-area cursor only while the
+        // pointer is actually over this window.
+        if (!GetCapture()) refresh_cursor(w);
+        return TRUE;
     case WM_NCMOUSEMOVE: {
         hover = caption_id(wp);
         TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE | TME_NONCLIENT, w, 0};
@@ -369,6 +440,7 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         if (held) cancel();
         address.tracking = FALSE;
         if (msg != WM_CAPTURECHANGED) address.pending = FALSE;
+        else refresh_cursor(w);
         break;
     case WM_NCDESTROY:
         frame = NULL;
@@ -403,8 +475,15 @@ uint64_t shell_buttons_attach(void) {
     const UINT dpi = GetDpiForWindow(w);
     const int edge = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
                      GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    // Keep child HWNDs (embedded DevTools) painted above the D3D12
+    // DirectComposition visual instead of being covered by the frame.
+    SetWindowLongPtrW(w, GWL_STYLE, GetWindowLongPtrW(w, GWL_STYLE) | WS_CLIPCHILDREN);
     return SetWindowPos(w, NULL, 0, 0, outer.right - outer.left, client.bottom + edge,
                         SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+}
+
+uint64_t shell_frame_hwnd(void) {
+    return (uint64_t)(uintptr_t)frame;
 }
 
 uint64_t shell_frame_state(uint64_t start) {
@@ -431,5 +510,46 @@ void shell_address_bounds(uint64_t x, uint64_t y, uint64_t width, uint64_t heigh
     if (!EqualRect(&address.rect, &rect)) {
         address.pending = address.tracking = FALSE;
         address.rect = rect;
+        // Chromium's text view is 24 DIP high, centered in the 34-DIP
+        // location bar (y+5..y+29). Blood's field is 28 DIP, so inset 2 DIP
+        // top and bottom; double-click tracking keeps the full field rect.
+        const int height = MulDiv(24, dpi, 96);
+        const int inset = (rect.bottom - rect.top - height) / 2;
+        address.cursor = rect;
+        if (inset > 0) {
+            address.cursor.top = rect.top + inset;
+            address.cursor.bottom = address.cursor.top + height;
+        }
+        // A stationary pointer gets no WM_SETCURSOR when the field appears,
+        // disappears, or moves (menu, resize, DPI change); refresh it now.
+        refresh_cursor(frame);
+    }
+}
+
+void shell_page_cursor(uint64_t x, uint64_t y, uint64_t width, uint64_t height, uint64_t code) {
+    if (!frame) return;
+    const UINT dpi = GetDpiForWindow(frame);
+    RECT rect = {MulDiv((int)x, dpi, 96), MulDiv((int)y, dpi, 96),
+                 MulDiv((int)(x + width), dpi, 96), MulDiv((int)(y + height), dpi, 96)};
+    if (code > 12) code = 0;
+    if (!EqualRect(&page.rect, &rect) || page.code != code) {
+        page.rect = rect;
+        page.code = code;
+        // Cursor changes under a stationary pointer do not produce
+        // WM_SETCURSOR; refresh immediately when the page rect or code moves.
+        refresh_cursor(frame);
+    }
+}
+
+void shell_split_cursor(uint64_t x, uint64_t y, uint64_t width, uint64_t height, uint64_t code) {
+    if (!frame) return;
+    const UINT dpi = GetDpiForWindow(frame);
+    RECT rect = {MulDiv((int)x, dpi, 96), MulDiv((int)y, dpi, 96),
+                 MulDiv((int)(x + width), dpi, 96), MulDiv((int)(y + height), dpi, 96)};
+    if (code != 3 && code != 4) code = 0;
+    if (!EqualRect(&split.rect, &rect) || split.code != code) {
+        split.rect = rect;
+        split.code = code;
+        refresh_cursor(frame);
     }
 }

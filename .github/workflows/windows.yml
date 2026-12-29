@@ -123,6 +123,13 @@ jobs:
           }
           Expand-Archive -LiteralPath $zip -DestinationPath "$HOME\.blood"
           & "$HOME\.blood\bin\blood.exe" --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: out/devtools-cache
+          key: devtools-${{ hashFiles('desktop/devtools/*.json', 'scripts/devtools.py') }}
       - name: Build, unit-test and package the native window
         shell: pwsh
         run: ./scripts/build-desktop.ps1 -EngineDir candidate

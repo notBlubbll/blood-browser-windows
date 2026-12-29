@@ -49,6 +49,7 @@ pub fn executable() -> PathBuf {
 }
 
 pub struct Engine {
+    pub endpoint: Arc<std::sync::OnceLock<(u16, String)>>,
     tx: Option<Sender<Value>>,
     commands: Option<Arc<OwnedHandle>>,
     pub events: Receiver<Value>,
@@ -62,17 +63,20 @@ impl Engine {
         let (out, events) = mpsc::channel();
         let commands = event(false).map(Arc::new);
         let signal = commands.as_ref().ok().cloned();
+        let endpoint = Arc::new(std::sync::OnceLock::new());
+        let published = endpoint.clone();
         let worker = thread::spawn(move || {
             let post = |event| {
                 if out.send(event).is_ok() {
                     wake();
                 }
             };
-            if let Err(e) = run(rx, commands, &post) {
+            if let Err(e) = run(rx, commands, &post, &published) {
                 post(json!({"method":"Desktop.error","message":e.to_string()}));
             }
         });
         Self {
+            endpoint,
             tx: Some(tx),
             commands: signal,
             events,
@@ -146,6 +150,7 @@ fn run(
     rx: Receiver<Value>,
     commands: io::Result<Arc<OwnedHandle>>,
     post: &impl Fn(Value),
+    published: &std::sync::OnceLock<(u16, String)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let commands = commands?;
     let token = nonce();
@@ -204,6 +209,7 @@ fn run(
     if unsafe { WSAEventSelect(fd, net, (FD_READ | FD_WRITE | FD_CLOSE) as i32) } != 0 {
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }).into());
     }
+    let _ = published.set((port, token));
     post(json!({"method":"Desktop.ready"}));
     fn blocked(e: &tungstenite::Error) -> bool {
         matches!(e, tungstenite::Error::Io(err) if err.kind() == io::ErrorKind::WouldBlock)

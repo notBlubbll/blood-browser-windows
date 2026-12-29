@@ -9,6 +9,10 @@ extern service Controller {
     fn frame_state(start: u64) -> u64 = "shell_frame_state";
     fn icon(name: [u8], dpi: u64, color: u32, mut dst: [u8]) -> u64 = "shell_icon";
     fn address_bounds(x: u64, y: u64, width: u64, height: u64) = "shell_address_bounds";
+    fn page_cursor(x: u64, y: u64, width: u64, height: u64, code: u64) = "shell_page_cursor";
+    fn hwnd() -> u64 = "shell_frame_hwnd";
+    fn dock(parent_hwnd: u64, x: u64, y: u64, w: u64, h: u64) = "shell_dock";
+    fn split_cursor(x: u64, y: u64, width: u64, height: u64, code: u64) = "shell_split_cursor";
     fn waker(host: u64) -> u64 = "shell_waker";
     fn start(host: u64, callback: u64) -> u64 = "shell_start_host";
     fn stop() = "shell_stop";
@@ -30,6 +34,11 @@ const TAB_MENU: u64 = 5
 const ADDRESS_MENU: u64 = 6
 const BOOKMARKS: u64 = 1
 const HISTORY: u64 = 2
+// page_input packs InputEvent.mods: opt 1, cmd 2 (Ctrl on Windows), ctrl 4 (Super), shift 8.
+const PAGE_OPT: u64 = 1
+const PAGE_CMD: u64 = 2
+const PAGE_CTRL: u64 = 4
+const PAGE_SHIFT: u64 = 8
 
 struct Action {
     op: u64
@@ -47,6 +56,8 @@ enum Msg {
     Select(u64), CloseAt(u64), Show(u64), Visit(u64), Edit(ui.FieldChange), Send(Action)
     ToggleBar, Popup(u64), Dismiss, OpenSaved(u64), Previous
     OpenLink, CopyLink, CopyAddress, PasteAddress, Duplicate
+    TabInput(TabPointer), TabCancel, TabAnim(u64, u64)
+    DockDrag(ui.DragEvent)
 }
 
 struct State {
@@ -57,11 +68,14 @@ struct State {
     panel: u64 = 0
     popup: u64 = 0
     menu_x: f32 = 0.0
+    inspect_x: f32 = 0.0
+    picking: bool = false
     menu_y: f32 = 0.0
     menu_tab: u64 = 0
     link: str = ""
     page_buttons: u64 = 0
     pressed_tab: Option<u64> = .None
+    drag: TabDrag = TabDrag {}
     bar: bool = true
     saved: Vec<str> = []
     entries: Vec<str> = []
@@ -69,6 +83,7 @@ struct State {
     can_back: bool = false
     can_forward: bool = false
     loading: bool = false
+    phases: Vec<u64> = []
     status: str = "Starting..."
     frame: u64 = 0
     caption_flags: u64 = 0
@@ -77,6 +92,16 @@ struct State {
     scrollbars: Vec<ui.PaintRect> = []
     bitmap: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     background: u32 = 0xffffff
+    // DevTools dock: shell_value(25) gives the open side (0 closed, 1 right, 2 bottom)
+    // and shell_value(26) the preferred side even while closed.
+    dock: u64 = 0
+    dock_preferred: u64 = 1
+    dock_width: f32 = 0.0
+    dock_height: f32 = 0.0
+    dock_drag: f32 = 0.0
+    dock_bounds: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    view_w: f32 = 1120.0
+    view_h: f32 = 760.0
     queue: Vec<Action> = []
 }
 
@@ -100,16 +125,19 @@ priv fn key_action(k: ui.KeyIn, down: bool, mods: u64) -> ui.Reply<Msg> {
     let text: str = ""
     match k {
         .Char { ch } => {
-            if mods & 2 != 0 && (ch is 'l' | 't' | 'w' | 'r' | 'h' | 'd' | 'b' | 'o') { return .Pass }
-            if mods == 2 && ch >= '1' && ch <= '9' { return .Pass }
-            if mods & 2 != 0 && ch == 'v' && down { return .Send(.Send(Action { op: 28 })) }
-            if mods & 2 != 0 && ch == 'c' && down { return .Send(.Send(Action { op: 27 })) }
+            // DevTools chords (draw) must reach the shell before page input, so Ctrl+Shift+C picks
+            // an element instead of copying and Ctrl+Shift+I/J are not sent to the page.
+            if mods == PAGE_CMD + PAGE_SHIFT && (ch is 'i' | 'j' | 'c') { return .Pass }
+            if mods & PAGE_CMD != 0 && (ch is 'l' | 't' | 'w' | 'r' | 'h' | 'd' | 'b' | 'o') { return .Pass }
+            if mods == PAGE_CMD && ch >= '1' && ch <= '9' { return .Pass }
+            if mods & PAGE_CMD != 0 && ch == 'v' && down { return .Send(.Send(Action { op: 28 })) }
+            if mods & PAGE_CMD != 0 && ch == 'c' && down { return .Send(.Send(Action { op: 27 })) }
             code = if ch >= 'a' && ch <= 'z' { ch.to_u64() - 32 } else { ch.to_u64() }
             text.push_char(std.text.Char.check(ch) ?? return .Pass)
         }
         .Enter => { code = 13; text = "Enter" }
         .Space => { code = 32; text = " " }
-        .Tab => { if mods & 2 != 0 { return .Pass }; code = 9; text = "Tab" }
+        .Tab => { if mods & PAGE_CMD != 0 { return .Pass }; code = 9; text = "Tab" }
         .Backspace => { code = 8; text = "Backspace" }
         .Escape => { code = 27; text = "Escape" }
         .Delete => { code = 46; text = "Delete" }
@@ -117,21 +145,21 @@ priv fn key_action(k: ui.KeyIn, down: bool, mods: u64) -> ui.Reply<Msg> {
         .End => { code = 35; text = "End" }
         .PageUp => { code = 33; text = "PageUp" }
         .PageDown => { code = 34; text = "PageDown" }
-        .Left => { if mods & 1 != 0 { return .Pass }; code = 37; text = "ArrowLeft" }
+        .Left => { if mods & PAGE_OPT != 0 { return .Pass }; code = 37; text = "ArrowLeft" }
         .Up => { code = 38; text = "ArrowUp" }
-        .Right => { if mods & 1 != 0 { return .Pass }; code = 39; text = "ArrowRight" }
+        .Right => { if mods & PAGE_OPT != 0 { return .Pass }; code = 39; text = "ArrowRight" }
         .Down => { code = 40; text = "ArrowDown" }
         _ => return .Pass
     }
     .Send(.Send(Action { op: if down { 25 } else { 26 }, arg: code, text: move text, mods }))
 }
 
-priv fn page_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn page_input(move e: ui.InputEvent, escape_to_shell: bool) -> ui.Reply<Msg> {
     let mods: u64 = 0
-    if e.mods.opt { mods += 1 }
-    if e.mods.cmd { mods += 2 }
-    if e.mods.ctrl { mods += 4 }
-    if e.mods.shift { mods += 8 }
+    if e.mods.opt { mods += PAGE_OPT }
+    if e.mods.cmd { mods += PAGE_CMD }
+    if e.mods.ctrl { mods += PAGE_CTRL }
+    if e.mods.shift { mods += PAGE_SHIFT }
     let x = e.x
     let y = e.y
     match move e.kind {
@@ -140,8 +168,9 @@ priv fn page_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
         .Move => .Send(.Send(Action { op: 22, x, y, mods }))
         .Wheel { dx, dy, .. } => .Send(.Send(Action { op: 23, x, y, dx, dy, mods }))
         .Text { text } => .Send(.Send(Action { op: 24, text: move text }))
-        .Key { key, .. } => key_action(key, true, mods)
-        .KeyUp { key } => key_action(key, false, mods)
+        // Picking and open popups/panels own Escape, so let the shell's Escape shortcut handle it.
+        .Key { key, .. } => if escape_to_shell && key is ui.KeyIn.Escape { .Pass } else { key_action(key, true, mods) }
+        .KeyUp { key } => if escape_to_shell && key is ui.KeyIn.Escape { .Pass } else { key_action(key, false, mods) }
         .Cancel => .Send(.Send(Action { op: 32, x: -1.0, y: -1.0 }))
         .Leave => .Send(.Send(Action { op: 31 }))
         _ => .Pass
@@ -179,6 +208,17 @@ priv fn menu_item(mut v: ui.View<Msg>, key: str, label: str, shortcut: str, styl
 
 priv fn tabs_id() -> ui.Id { ui.key("root").child("frame").child("tabs") }
 
+// Visible tab range for the tab strip. Keep the count and first index in step
+// with tabs() so the run loop invalidates only indicators that are on screen.
+priv fn visible_tabs(width: f32, active: u64, total: u64, caption_flags: u64) -> (u64, u64) {
+    let g = tab_strip_geometry(width, active, total, caption_flags)
+    (g.first, g.last)
+}
+
+priv fn tab_phase(s: State, i: u64) -> u64 {
+    if i < s.phases.len() { s.phases[i] } else { 0u64 }
+}
+
 // The hit target runs to the top edge when maximized. Only the middle
 // 28 DIPs receive the hover background (UpdateButtonBorders).
 priv fn strip_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, size: f32, radius: f32, move msg: Msg) {
@@ -193,6 +233,123 @@ priv fn strip_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, size:
     v.describe(0u8, label)
 }
 
+priv fn tab_padding(w: f32, selected: bool) -> f32 {
+    let compact = w < (if selected { 52.0 } else { 32.0 })
+    if compact { 0.0 } else { 8.0 }
+}
+
+// Left-button / Escape input on a tab. Returning Send on Down captures the pointer on that
+// tab; coordinates are converted back to absolute window DIPs because the captured tab moves.
+priv fn tab_reply(index: u64, width: f32, phase: TabDragPhase, ghost: bool, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let px = e.rect.x + e.x
+    let py = e.rect.y + e.y
+    let rx = e.rect.x
+    let ry = e.rect.y
+    let rw = e.rect.w
+    let rh = e.rect.h
+    let t = e.time_ns
+    match move e.kind {
+        .Down { button, .. } => {
+            // A new press during settlement finishes the old animation and is never swallowed.
+            if button is .Left && (phase is .Idle || phase is .Settling) {
+                return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_DOWN, x: px, y: py, time_ns: t,
+                    viewport_w: width, rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh, ghost }))
+            }
+            .Pass
+        }
+        .Move => {
+            if phase is .Pressed || phase is .Dragging {
+                return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_MOVE, x: px, y: py, time_ns: t,
+                    viewport_w: width, rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh }))
+            }
+            .Pass
+        }
+        .Up { button } => {
+            if button is .Left && (phase is .Pressed || phase is .Dragging) {
+                return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_UP, x: px, y: py, time_ns: t,
+                    viewport_w: width, rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh }))
+            }
+            .Pass
+        }
+        .Cancel => {
+            if phase is .Pressed || phase is .Dragging {
+                return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_CANCEL, time_ns: t, viewport_w: width,
+                    rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh }))
+            }
+            .Pass
+        }
+        .Key { key, .. } => {
+            if phase is .Pressed || phase is .Dragging {
+                if key is .Escape {
+                    return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_ESCAPE, time_ns: t, viewport_w: width,
+                        rect_x: rx, rect_y: ry, rect_w: rw, rect_h: rh }))
+                }
+                // Chromium completes a drag on any non-Escape key.
+                if phase is .Dragging {
+                    return .Send(.TabInput(TabPointer { index, kind: TAB_INPUT_UP, time_ns: t, viewport_w: width }))
+                }
+            }
+            .Pass
+        }
+        _ => .Pass
+    }
+}
+
+// Shared tab contents for real tabs and the floating ghost. The real version keeps the close
+// button as an interactive control, so pressing it never starts a drag.
+priv fn tab_body(mut v: ui.View<Msg>, s: State, i: u64, w: f32, selected: bool, hot: bool,
+    title: ui.StyleId, close_style: ui.StyleId, interactive: bool) {
+    let show_close = selected || w >= 84.0
+    let compact = w < (if selected { 52.0 } else { 32.0 })
+    if hot && !selected {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 6.0, w, h: 28.0 }, radius: 10.0, fill: rgb(0x611217) })
+    }
+    if !compact || !selected {
+        let phase = tab_phase(s, i)
+        if (phase & 3) != 0 { loading_icon(mut v, phase) }
+        else { glyph(mut v, "site", "favicon", std.f32.min(16.0, w)) }
+    }
+    if !compact {
+        let room = w - 32.0 - (if show_close { 20.0 } else { 0.0 })
+        if room > 8.0 {
+            v.rect("pre", ui.Box.fixed(8.0, 1.0))
+            v.text_box("title", shortened(s.tabs[i], ((room - 8.0) / 7.4).to_u64()), .Fill, .Fixed(16.0), title)
+        } else { v.space() }
+        if show_close { v.rect("post", ui.Box.fixed(4.0, 1.0)) }
+    }
+    // TabCloseButton::TargetForRect excludes its 6-DIP border for a mouse.
+    if show_close {
+        if interactive {
+            tool(mut v, "close", "close", "Close tab", 16.0, 16.0, close_style, .CloseAt(i))
+        } else {
+            v.row("close", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: close_style }) { mut v =>
+                glyph(mut v, "icon", "close", 16.0)
+            }
+        }
+    }
+}
+
+// Visual left edge of the active tab after applying the drag's in-flight offsets.
+priv fn tab_active_left(s: State, g: TabStripGeometry) -> f32 {
+    if !tab_drag_showing(s.drag) {
+        return TAB_STRIP_LEFT + (s.active - g.first).to_f32() * g.step
+    }
+    let x = TAB_STRIP_LEFT
+    let q = 0u64
+    let prev = 0.0
+    for slot in g.first..g.last {
+        if slot != s.drag.source {
+            let current = if q < s.drag.offsets.len() { s.drag.offsets[q] } else { 0.0 }
+            x += std.f32.max(0.0, current - prev)
+            prev = current
+            if slot == s.active { return x }
+            x += tab_width(g, s.active, slot) + TAB_GAP
+            q += 1u64
+        }
+    }
+    x
+}
+
 priv fn tabs(s: State, mut v: ui.View<Msg>, width: f32) {
     let active = v.style(ui.Style { bg: .Some(rgb(0x6f161c)), radii: .Some(ui.CornerRadii { tl: 10.0, tr: 10.0 }) })
     let separator = v.style(ui.Style { radius: 1.0, bg: .Some(rgb(0x6f161c)) })
@@ -201,55 +358,74 @@ priv fn tabs(s: State, mut v: ui.View<Msg>, width: f32) {
     let fullscreen = (s.caption_flags & 64) != 0
     // Visible body = 256 - 2*12. The 18 DIP overlap leaves a 6 DIP gap.
     // Reserve leading control, new tab button, grab handle and Win32 controls.
-    let available = std.f32.max(38.0, width - 40.0 - 28.0 - 42.0 - (if fullscreen { 0.0 } else { 137.0 }))
-    let count = 1u64 + ((available - 38.0) / 14.0).to_u64()
-    let first = if s.active >= count { s.active - count + 1 } else { 0u64 }
-    let visible = std.num.max(1u64, std.num.min(s.tabs.len(), count))
-    let selected_step = std.num.clamp(available / visible.to_f32(), 38.0, 238.0)
-    let step = std.f32.min(238.0, (available - selected_step) / std.num.max(1u64, visible - 1).to_f32())
+    let g = tab_strip_geometry(width, s.active, s.tabs.len(), s.caption_flags)
+    let first = g.first
+    let last = g.last
+    let selected_step = g.selected_step
+    let step = g.step
+    let showing = tab_drag_showing(s.drag)
+    let source = s.drag.source
+    let phase = s.drag.phase
     v.stack("frame", ui.Box { h: .Fixed(40.0) }) { mut v =>
         if !s.tabs.is_empty() {
-            let x = 28.0 + (s.active - first).to_f32() * step
-            v.row("shape", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: 6.0, bottom: 0.0, right: 0.0 }, align: .End }) { mut v =>
-                glyph(mut v, "left", "footL", 12.0)
-                v.rect("selected", ui.Box { w: .Fixed(selected_step - 6.0), h: .Fixed(34.0), style: active })
-                glyph(mut v, "right", "footR", 12.0)
+            let hide_shape = showing && source == s.active && source < s.tabs.len()
+            let x = if showing {
+                if hide_shape { 0.0 } else { std.f32.max(0.0, tab_active_left(s, g) - 12.0) }
+            } else { 28.0 + (s.active - first).to_f32() * step }
+            if !hide_shape {
+                v.row("shape", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: 6.0, bottom: 0.0, right: 0.0 }, align: .End }) { mut v =>
+                    glyph(mut v, "left", "footL", 12.0)
+                    v.rect("selected", ui.Box { w: .Fixed(selected_step - 6.0), h: .Fixed(34.0), style: active })
+                    glyph(mut v, "right", "footR", 12.0)
+                }
             }
         }
         v.row("tabs", ui.Box { h: .Fixed(40.0), pad: ui.Insets { left: 6.0, right: 0.0, top: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
             strip_button(mut v, "list", "chevron", "Open tabs", 18.0, 10.0, .Popup(TAB_LIST))
             v.rect("before", ui.Box.fixed(6.0, 1.0))
-            for i in first..std.num.min(s.tabs.len(), first + count) {
+            let q = 0u64
+            let prev_offset = 0.0
+            for i in first..last {
                 let selected = i == s.active
                 let hot = v.hover_within(tabs_id().child("tab$i"))
                 let next_hot = v.hover_within(tabs_id().child("tab${i + 1}"))
-                let w = (if selected { selected_step } else { step }) - 6.0
-                let show_close = selected || w >= 84.0
-                let compact = w < (if selected { 52.0 } else { 32.0 })
-                let padding = if compact { 0.0 } else { 8.0 }
-                v.row("tab$i", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(padding, 0.0) }) { mut v =>
-                    if hot && !selected {
-                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 6.0, w, h: 28.0 }, radius: 10.0, fill: rgb(0x611217) })
+                let hidden = showing && i == source
+                if hidden {
+                    // Keep the captured tab mounted at zero width while its ghost follows the cursor.
+                    let hidden_style = v.style(ui.Style { opacity: 0.0 })
+                    v.row("tab$i", ui.Box { w: .Fixed(0.0), h: .Fill, style: hidden_style }) { mut _v => () }
+                    v.on_click(.Select(i))
+                    v.on_input(|move e| tab_reply(i, width, phase, false, move e))
+                } else {
+                    if showing {
+                        let current = if q < s.drag.offsets.len() { s.drag.offsets[q] } else { 0.0 }
+                        let spacer = std.f32.max(0.0, current - prev_offset)
+                        if spacer > 0.001 { v.rect("drag_gap$i", ui.Box.fixed(spacer, 1.0)) }
+                        prev_offset = current
+                        q += 1u64
                     }
-                    if !compact || !selected { glyph(mut v, "site", "favicon", std.f32.min(16.0, w)) }
-                    if !compact {
-                        let room = w - 32.0 - (if show_close { 20.0 } else { 0.0 })
-                        if room > 8.0 {
-                            v.rect("pre", ui.Box.fixed(8.0, 1.0))
-                            v.text_box("title", shortened(s.tabs[i], ((room - 8.0) / 7.4).to_u64()), .Fill, .Fixed(16.0), title)
-                        } else { v.space() }
-                        if show_close { v.rect("post", ui.Box.fixed(4.0, 1.0)) }
+                    let w = tab_width(g, s.active, i)
+                    let padding = tab_padding(w, selected)
+                    v.row("tab$i", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(padding, 0.0) }) { mut v =>
+                        tab_body(mut v, s, i, w, selected, hot, title, close_style, true)
                     }
-                    // TabCloseButton::TargetForRect excludes its 6-DIP border for a mouse.
-                    if show_close { tool(mut v, "close", "close", "Close tab", 16.0, 16.0, close_style, .CloseAt(i)) }
+                    v.on_click(.Select(i))
+                    v.on_input(|move e| tab_reply(i, width, phase, false, move e))
+                    v.describe(if selected { ui.SELECTED } else { 0u8 }, s.tabs[i])
+                    if showing {
+                        v.rect("gap$i", ui.Box.fixed(TAB_GAP, 1.0))
+                    } else if !selected && i + 1 != s.active && !hot && !next_hot {
+                        v.rect("l$i", ui.Box.fixed(2.0, 1.0))
+                        v.rect("sep$i", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: separator })
+                        v.rect("r$i", ui.Box.fixed(2.0, 1.0))
+                    } else { v.rect("gap$i", ui.Box.fixed(6.0, 1.0)) }
                 }
-                v.on_click(.Select(i))
-                v.describe(if selected { ui.SELECTED } else { 0u8 }, s.tabs[i])
-                if !selected && i + 1 != s.active && !hot && !next_hot {
-                    v.rect("l$i", ui.Box.fixed(2.0, 1.0))
-                    v.rect("sep$i", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: separator })
-                    v.rect("r$i", ui.Box.fixed(2.0, 1.0))
-                } else { v.rect("gap$i", ui.Box.fixed(6.0, 1.0)) }
+            }
+            if showing {
+                // Keep the gap and the add button in place when the drop slot is after the last tab.
+                let last_offset = if q > 0 && q - 1 < s.drag.offsets.len() { s.drag.offsets[q - 1] } else { 0.0 }
+                let trailing = std.f32.max(0.0, (s.drag.width + TAB_GAP) - last_offset)
+                if trailing > 0.001 { v.rect("drag_tail", ui.Box.fixed(trailing, 1.0)) }
             }
             strip_button(mut v, "add", "plus", "New tab (Ctrl+T)", 16.0, 14.0, .New)
         }
@@ -257,12 +433,36 @@ priv fn tabs(s: State, mut v: ui.View<Msg>, width: f32) {
             let top = if (s.caption_flags & 128) != 0 { 0.0 } else { 1.0 }
             v.row("controls", ui.Box { h: .Fixed(40.0), pad: ui.Insets { top, bottom: 0.0, left: 0.0, right: 0.0 }, justify: .End }) { mut v => caption(mut v, s.caption_flags) }
         }
+        if showing && source < s.tabs.len() {
+            // Dragged tab is declared last so it paints and hit-tests above the strip.
+            let selected = source == s.active
+            let w = if s.drag.width > 0.0 { s.drag.width } else { tab_width(g, s.active, source) }
+            let left = if tab_drag_settling(s.drag) || (phase is .Pressed && s.drag.on_ghost) {
+                s.drag.ghost_x
+            } else { tab_drag_ghost_left(s.drag) }
+            let padding = tab_padding(w, selected)
+            let raised = v.style(ui.Style { bg: .Some(rgb(0x6f161c)),
+                radii: .Some(ui.CornerRadii { tl: 10.0, tr: 10.0 }),
+                shadow_alpha: 0.35, shadow_blur: 12.0, shadow_dy: 3.0 })
+            v.row("drag_layer", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.max(0.0, left), top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                v.row("drag_tab", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, justify: .Center, pad: ui.Insets.xy(padding, 0.0), style: raised }) { mut v =>
+                    tab_body(mut v, s, source, w, selected, false, title, close_style, false)
+                }
+                // The ghost stays the pointer-capture target when a new press starts during
+                // settlement, so the following moves/releases and clicks are not swallowed.
+                v.on_input(|move e| tab_reply(source, width, phase, true, move e))
+                v.decorative()
+            })
+            v.decorative()
+        }
     }
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let width = v.width()
-    let size = page_size(width, v.height(), s.panel, header_height(s))
+    let layout = dock_layout(width, v.height(), header_height(s), s.panel, s.dock, s.dock_preferred, s.dock_width, s.dock_height)
+    let size = layout.page
+    let escape_to_shell = s.picking || s.popup != 0 || s.panel != 0 || tab_drag_dragging(s.drag)
     let base = v.style(ui.Style { bg: .Some(rgb(0x570f13)) })
     let strip = v.style(ui.Style { bg: .Some(rgb(0x6f161c)) })
     let button = ui.Style {
@@ -289,7 +489,13 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true, shift: true }, .ToggleBar)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .Show(BOOKMARKS))
     v.key(.F { n: 6 }, ui.Mods {}, .Focus)
-    if s.popup != 0 || s.panel != 0 { v.key(.Escape, ui.Mods {}, .Dismiss) }
+    v.key(.F { n: 12 }, ui.Mods {}, .Send(Action { op: 14 }))
+    v.key(.Char { ch: 'i' }, ui.Mods { cmd: true, shift: true }, .Send(Action { op: 14 }))
+    v.key(.Char { ch: 'j' }, ui.Mods { cmd: true, shift: true }, .Send(Action { op: 15 }))
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Send(Action { op: 16 }))
+    if tab_drag_dragging(s.drag) { v.key(.Escape, ui.Mods {}, .TabCancel) }
+    else if s.picking { v.key(.Escape, ui.Mods {}, .Send(Action { op: 18 })) }
+    else if s.popup != 0 || s.panel != 0 { v.key(.Escape, ui.Mods {}, .Dismiss) }
     v.key(.Tab, ctrl, .Cycle)
     v.key(.Tab, ui.Mods { cmd: true, shift: true }, .Previous)
     for i in 0..std.num.min(8u64, s.tabs.len()) {
@@ -313,7 +519,9 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 tool(mut v, "info", info, "Page information", 24.0, 16.0, round, .Popup(PAGE_INFO))
                 v.text_field("url", "Search DuckDuckGo or enter address", s.address, ui.FieldSpec { style: field, h: .Fixed(28.0) }, |move change| .Edit(move change))
                 v.on_key(.Enter, ui.Mods {}, .Go)
-                v.on_key(.Escape, ui.Mods {}, .Reset)
+                if tab_drag_dragging(s.drag) { v.on_key(.Escape, ui.Mods {}, .TabCancel) }
+                else if s.picking { v.on_key(.Escape, ui.Mods {}, .Send(Action { op: 18 })) }
+                else { v.on_key(.Escape, ui.Mods {}, .Reset) }
                 if s.url.starts_with("https://") || s.url.starts_with("http://") {
                     tool(mut v, "save", if s.starred { "starred" } else { "star" }, "Toggle bookmark", 24.0, 20.0, round, .Star)
                 }
@@ -364,10 +572,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    v.on_input(page_input)
+                    v.on_input(|move e| page_input(move e, escape_to_shell))
                 }
                 if s.panel > 0 {
-                    v.col("library", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets.all(10.0), style: strip }) { mut v =>
+                    v.col("library", ui.Box { w: .Fixed(SIDE), h: .Fixed(layout.library.h), pad: ui.Insets.all(10.0), style: strip }) { mut v =>
                         v.row("heading", ui.Box { align: .Center, h: .Fixed(36.0) }) { mut v =>
                             v.label(if s.panel == BOOKMARKS { "Bookmarks" } else { "History" })
                             v.space()
@@ -382,6 +590,29 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            // The embedded DevTools pane is part of the body, below the frame and toolbars.
+            // It never overlaps the page: the page and library are shortened along the docked axis.
+            if layout.side != DOCK_NONE && layout.pane.w > 0.0 && layout.pane.h > 0.0 {
+                let split_style = v.style(ui.Style { bg: .Some(rgb(0x3a3a3a)), hover_bg: .Some(rgb(0x91363b)) })
+                let pane_style = v.style(ui.Style { bg: .Some(rgb(0x202124)) })
+                if layout.side == DOCK_RIGHT {
+                    v.row("dock_region", ui.Box { w: .Fill, h: .Fill, justify: .End, gap: 0.0 }) { mut v =>
+                        v.row("dock", ui.Box { w: .Fixed(layout.splitter.w + layout.pane.w), h: .Fill, gap: 0.0 }) { mut v =>
+                            v.rect("splitter", ui.Box { w: .Fixed(layout.splitter.w), h: .Fill, style: split_style })
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(.DockDrag(ev)) })
+                            v.rect("pane", ui.Box { w: .Fixed(layout.pane.w), h: .Fill, style: pane_style })
+                        }
+                    }
+                } else {
+                    v.col("dock_region", ui.Box { w: .Fill, h: .Fill, justify: .End, gap: 0.0 }) { mut v =>
+                        v.col("dock", ui.Box { w: .Fill, h: .Fixed(layout.splitter.h + layout.pane.h), gap: 0.0 }) { mut v =>
+                            v.rect("splitter", ui.Box { w: .Fill, h: .Fixed(layout.splitter.h), style: split_style })
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(.DockDrag(ev)) })
+                            v.rect("pane", ui.Box { w: .Fill, h: .Fixed(layout.pane.h), style: pane_style })
+                        }
+                    }
+                }
+            }
             if s.status != "Shared RGBA" && s.status != "PNG" {
                 v.col("status", ui.Box { h: .Fill, justify: .End }) { mut v =>
                     v.text("message", shortened(s.status, 74), status)
@@ -390,7 +621,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             if s.popup != 0 {
                 let context = s.popup >= PAGE_MENU
                 let left = if context { std.num.clamp(s.menu_x, 0.0, width - 276.0) } else { 7.0 }
-                let top = if context { std.num.clamp(s.menu_y, 0.0, std.f32.max(1.0, size.h - 212.0)) } else { 4.0 }
+                let top = if context { std.num.clamp(s.menu_y, 0.0, std.f32.max(1.0, size.h - 246.0)) } else { 4.0 }
                 v.row("overlay", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 2.0, bottom: 2.0 }, justify: if s.popup == MENU { .End } else { .Start } }) { mut v =>
                     v.on_click(.Dismiss)
                     v.col("popup", ui.Box { w: .Fixed(274.0), max_h: size.h - 8.0, style: menu, pad: ui.Insets.all(8.0) }) { mut v =>
@@ -400,6 +631,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                             menu_item(mut v, "history", "History", "Ctrl+H", normal, muted, .Show(HISTORY))
                             menu_item(mut v, "bookmarks", "Bookmarks", "Ctrl+Shift+O", normal, muted, .Show(BOOKMARKS))
                             menu_item(mut v, "bar", if s.bar { "Hide bookmarks bar" } else { "Show bookmarks bar" }, "Ctrl+Shift+B", normal, muted, .ToggleBar)
+                            menu_item(mut v, "tools", "Developer tools", "Ctrl+Shift+I", normal, muted, .Send(Action { op: 19 }))
                             v.button_box("info", "Page information", .Fill, .Fixed(32.0), normal, .Popup(PAGE_INFO))
                         } else if s.popup == TAB_LIST {
                             v.scroll("switcher", ui.Box { h: .Fixed(std.f32.min(size.h - 24.0, 32.0 * s.tabs.len().to_f32())) }) { mut v =>
@@ -416,6 +648,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                             menu_item(mut v, "forward", "Forward", "Alt+Right", normal, muted, .Forward)
                             menu_item(mut v, "reload", "Reload", "Ctrl+R", normal, muted, .Reload)
                             menu_item(mut v, "copy", "Copy selection", "Ctrl+C", normal, muted, .Send(Action { op: 27 }))
+                            menu_item(mut v, "inspect", "Inspect", "", normal, muted, .Send(Action { op: 17, x: s.inspect_x, y: s.menu_y }))
                         } else if s.popup == TAB_MENU {
                             menu_item(mut v, "new", "New tab", "Ctrl+T", normal, muted, .New)
                             menu_item(mut v, "duplicate", "Duplicate", "", normal, muted, .Duplicate)
@@ -434,6 +667,21 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+    }
+}
+
+priv fn apply_tab_outcome(mut s: State, outcome: TabDragOutcome, mut cmds: ui.Cmds<Msg>) {
+    if outcome.settle {
+        let now_ns = std.perf.now_ns()
+        if tab_drag_begin_settle(mut s.drag, s.active, s.tabs.len(), s.caption_flags, now_ns) {
+            cmds.after(std.time.millis(TAB_ANIM_TICK_MS), .TabAnim(s.drag.generation, s.drag.anim_seq))
+        }
+    }
+    if outcome.select is .Some(i) {
+        if i != s.active { s.queue.push(Action { op: 2, arg: i }) }
+    }
+    if outcome.reorder is .Some(arg) {
+        s.queue.push(Action { op: 33, arg: arg })
     }
 }
 
@@ -476,6 +724,63 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             s.queue.push(Action { op: 7, text: s.entries[i].clone() })
             s.panel = 0
         }
+        .DockDrag(ev) => {
+            if s.dock == DOCK_RIGHT || s.dock == DOCK_BOTTOM {
+                if ev.kind is .Start {
+                    let start = if s.dock == DOCK_BOTTOM {
+                        dock_layout(s.view_w, s.view_h, header_height(s), s.panel, s.dock, s.dock_preferred, 0.0, s.dock_height)
+                    } else {
+                        dock_layout(s.view_w, s.view_h, header_height(s), s.panel, s.dock, s.dock_preferred, s.dock_width, 0.0)
+                    }
+                    s.dock_drag = if s.dock == DOCK_BOTTOM { start.pane.h } else { start.pane.w }
+                } else if ev.kind is .Move || ev.kind is .End {
+                    // The pane is on the right/bottom, so dragging the divider left/up grows it.
+                    let delta = if s.dock == DOCK_BOTTOM { ev.dy } else { ev.dx }
+                    let extent = dock_extent(s.view_w, s.view_h, header_height(s), s.panel, s.dock, s.dock_preferred,
+                        std.f32.max(0.0, s.dock_drag - delta))
+                    if s.dock == DOCK_BOTTOM { s.dock_height = extent } else { s.dock_width = extent }
+                }
+            }
+        }
+        .TabInput(p) => {
+            let old_phase = s.drag.phase
+            let old_dest = s.drag.destination
+            let total = s.tabs.len()
+            let outcome = tab_drag_pointer(mut s.drag, move p, s.active, total, s.caption_flags)
+            if old_phase is .Pressed && s.drag.phase is .Dragging {
+                tab_drag_snap_offsets(mut s.drag, s.active, total, s.caption_flags, s.drag.source)
+                if s.drag.destination != s.drag.source {
+                    let now_ns = std.perf.now_ns()
+                    if tab_drag_animate_offsets(mut s.drag, s.active, total, s.caption_flags, now_ns) {
+                        cmds.after(std.time.millis(TAB_ANIM_TICK_MS), .TabAnim(s.drag.generation, s.drag.anim_seq))
+                    }
+                }
+            } else if old_phase is .Dragging && s.drag.phase is .Dragging && s.drag.destination != old_dest {
+                let now_ns = std.perf.now_ns()
+                if tab_drag_animate_offsets(mut s.drag, s.active, total, s.caption_flags, now_ns) {
+                    cmds.after(std.time.millis(TAB_ANIM_TICK_MS), .TabAnim(s.drag.generation, s.drag.anim_seq))
+                }
+            }
+            apply_tab_outcome(mut s, outcome, mut cmds)
+        }
+        .TabCancel => {
+            if tab_drag_dragging(s.drag) {
+                let outcome = tab_drag_pointer(mut s.drag,
+                    TabPointer { index: s.drag.source, kind: TAB_INPUT_CANCEL, viewport_w: s.view_w },
+                    s.active, s.tabs.len(), s.caption_flags)
+                apply_tab_outcome(mut s, outcome, mut cmds)
+            }
+        }
+        .TabAnim(gen, seq) => {
+            if s.drag.generation == gen && s.drag.anim_seq == seq {
+                let now_ns = std.perf.now_ns()
+                if tab_drag_advance(mut s.drag, now_ns) {
+                    cmds.after(std.time.millis(TAB_ANIM_TICK_MS), .TabAnim(gen, seq))
+                } else {
+                    tab_drag_finish(mut s.drag)
+                }
+            }
+        }
         .Send(a) => {
             if a.op == 31 { s.popup = previous }
             if a.op == 32 { s.queue.push(Action { op: 32 }); s.queue.push(Action { op: 21, x: -1.0, y: -1.0 }) }
@@ -491,6 +796,24 @@ priv fn label(key: u64, i: u64, mut buf8: buf<u8>) -> str needs { Controller } {
         Controller.read(key, i, mut bytes)
     }
     std.text.from_utf8_slice(std.buf.slice_u8(buf8, 0, n)) ?? ""
+}
+
+// Keep background loading tabs current even while CDP is idle, but only
+// request a frame when an on-screen indicator's phase changed.
+priv fn sample_phases(mut s: State, width: f32) -> bool needs { Controller } {
+    if s.phases.is_empty() { return false }
+    let (first, last) = visible_tabs(width, s.active, s.tabs.len(), s.caption_flags)
+    let changed = false
+    for i in 0..s.phases.len() {
+        let current = s.phases[i]
+        if (current & 3) == 0 { continue }
+        let next = Controller.value(10000 + i)
+        if next != current {
+            s.phases[i] = next
+            if i >= first && i < last { changed = true }
+        }
+    }
+    changed
 }
 
 priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pixels: buf<u8>) -> bool needs { Controller, ui.WindowHost } {
@@ -510,13 +833,40 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
         s.link = label(7, 0, mut scratch)
         s.popup = PAGE_MENU
     }
+    let old_total = s.tabs.len()
+    let track_order = s.drag.phase is .Settling && old_total > 0 && s.drag.order.len() == old_total
+    let old_tabs: Vec<str> = []
+    if track_order {
+        for i in 0..old_total { old_tabs.push(s.tabs[i].clone()) }
+    }
     s.tabs.clear()
-    for i in 0..Controller.value(0) { s.tabs.push(label(1, i, mut scratch)) }
+    s.phases.clear()
+    for i in 0..Controller.value(0) {
+        s.tabs.push(label(1, i, mut scratch))
+        s.phases.push(Controller.value(10000 + i))
+    }
+    if s.drag.phase is .Pressed || s.drag.phase is .Dragging || s.drag.phase is .Settling {
+        if s.drag.total != s.tabs.len() {
+            tab_drag_abort(mut s.drag)
+        } else if track_order && s.tabs.len() == old_tabs.len() {
+            let matches = true
+            for p in 0..old_tabs.len() {
+                let idx = s.drag.order[p]
+                if idx >= old_tabs.len() { matches = false }
+                else if s.tabs[p] != old_tabs[idx] { matches = false }
+            }
+            if matches || s.drag.destination != s.drag.source { tab_drag_reconciled(mut s.drag) }
+        }
+    }
     s.status = label(2, 0, mut scratch)
     s.starred = Controller.value(5) != 0
     s.can_back = Controller.value(12) != 0
     s.can_forward = Controller.value(13) != 0
     s.loading = Controller.value(14) != 0
+    // Dock state comes from the DevTools side selection: 0 closed, 1 right, 2 bottom.
+    // value(26) keeps the preferred side available while the dock is closed.
+    s.dock = Controller.value(25)
+    s.dock_preferred = dock_preferred(Controller.value(26))
     let bookmarks = std.num.min(Controller.value(6), 25u64)
     if s.saved.len() != bookmarks {
         s.saved.clear()
@@ -538,6 +888,14 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
             w: std.f32.from_bits(wh.to_u32()), h: std.f32.from_bits((wh >> 32).to_u32()) }
         let fill = ui.Color.from_rgb(ink.to_u32() & 0xffffff, ((ink >> 24) & 255).to_f32() / 255.0)
         s.scrollbars.push(ui.PaintRect { at, fill, radius: std.f32.from_bits((ink >> 32).to_u32()) })
+    }
+    s.picking = Controller.value(21) != 0
+    let box_size = Controller.value(23)
+    if box_size != 0 {
+        let pos = Controller.value(22)
+        let at = ui.Rect { x: std.f32.from_bits(pos.to_u32()), y: std.f32.from_bits((pos >> 32).to_u32()),
+            w: std.f32.from_bits(box_size.to_u32()), h: std.f32.from_bits((box_size >> 32).to_u32()) }
+        s.scrollbars.push(ui.PaintRect { at, fill: ui.Color.from_rgb(0x6fa8dc, 0.66) })
     }
     let frame = Controller.value(2)
     let w = Controller.value(3)
@@ -589,6 +947,7 @@ priv fn extra_button(mut s: State, scene: ui.Scene<Msg>, event: u64) {
         }
         s.page_buttons = 0
         s.pressed_tab = .None
+        if tab_drag_dragging(s.drag) { tab_drag_abort(mut s.drag) }
         return
     }
     let down = kind == 1 || kind == 3
@@ -633,7 +992,7 @@ priv fn extra_button(mut s: State, scene: ui.Scene<Msg>, event: u64) {
     }
     if !down { s.page_buttons = s.page_buttons - bit }
     let r = scene.rect_of(page) ?? return
-    if bit == 2 { s.menu_x = x; s.menu_y = y - r.y }
+    if bit == 2 { s.menu_x = x; s.inspect_x = x - r.x; s.menu_y = y - r.y }
     s.queue.push(Action { op: if down { 20 } else { 21 }, arg: bit, x: x - r.x, y: y - r.y, mods })
 }
 
@@ -691,6 +1050,16 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
             extra_button(mut s, scene, event)
             scene.invalidate()
         }
+        // Place the native DevTools pane from the last Blood layout before any queued
+        // shell action. Closed docks and open menus pass zero dimensions (never a stale
+        // rect), but still supply the frame HWND as the native parent.
+        let dock_hidden = s.popup != 0 || s.dock == DOCK_NONE || s.dock_bounds.w <= 0.0 || s.dock_bounds.h <= 0.0
+        let (dock_x, dock_y, dock_w, dock_h) = if dock_hidden {
+            (0u64, 0u64, 0u64, 0u64)
+        } else {
+            dock_physical(s.dock_bounds.x, s.dock_bounds.y, s.dock_bounds.w, s.dock_bounds.h, flags >> 16)
+        }
+        Controller.dock(Controller.hwnd(), dock_x, dock_y, dock_w, dock_h)
         let paste = false
         for a in s.queue {
             if a.op == 28 {
@@ -708,20 +1077,28 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
             scene.input_with(mut s, .Commit { text: move text }, draw, on)
         }
         let vp = scene.vp()
+        s.view_w = vp.w
+        s.view_h = vp.h
         let surface = Controller.backing_size()
         if surface != backing {
             // Release can change the projection without changing the layout.
             backing = surface
             scene.invalidate()
         }
-        let size = page_size(vp.w, vp.h, s.panel, header_height(s))
+        // Keep the engine viewport on the same page rectangle Blood draws.
+        let poll_layout = dock_layout(vp.w, vp.h, header_height(s), s.panel, s.dock, s.dock_preferred, s.dock_width, s.dock_height)
+        let size = poll_layout.page
         let result = Controller.poll(size.w.to_u64(), size.h.to_u64(), flags >> 16)
         if result == 2 { break }
         if result == 1 {
             if !update(mut s, mut window, mut scratch, mut pixels) { return 3u8 }
             scene.invalidate()
+        } else if sample_phases(mut s, vp.w) {
+            scene.invalidate()
         }
         let kind = scene.step_host_with(s, mut window, draw)
+        let current = dock_layout(vp.w, vp.h, header_height(s), s.panel, s.dock, s.dock_preferred, s.dock_width, s.dock_height)
+        s.dock_bounds = current.pane
         if !(kind is ui.engine.FrameKind.Idle) {
             let target = if backing == 0 { vp } else {
                 ui.Size { w: (backing >> 32).to_f32(), h: (backing & 0xffffffff).to_f32() }
@@ -734,6 +1111,17 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
                 Controller.address_bounds(r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), r.h.to_u64())
             } else { Controller.address_bounds(0, 0, 0, 0) }
         }
+        // The divider is a Blood input target beside the native pane. Report its
+        // logical bounds for the WE/NS cursor, clearing it whenever the dock or a
+        // popup hides it.
+        let split = dock_splitter_rect(current)
+        if s.popup == 0 && split.w > 0.0 && split.h > 0.0 {
+            Controller.split_cursor(split.x.to_u64(), split.y.to_u64(), split.w.to_u64(), split.h.to_u64(), current.cursor)
+        } else { Controller.split_cursor(0, 0, 0, 0, 0) }
+        let content = ui.key("root").child("body").child("content").child("page")
+        if s.popup == 0 && scene.rect_of(content) is .Some(r) {
+            Controller.page_cursor(r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), r.h.to_u64(), Controller.value(24))
+        } else { Controller.page_cursor(0, 0, 0, 0, 0) }
         if test_mode {
             if std.perf.now_ns() - start > 30_000_000_000 {
                 scene.invalidate()
@@ -935,4 +1323,500 @@ test "tab list exposes tabs outside the visible strip at minimum width" {
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
     press(mut scene, mut s, root.child("body").child("overlay").child("popup").child("switcher").child("switch0"))
     assert s.popup == 0 && s.queue.len() == 1 && s.queue[0].op == 2 && s.queue[0].arg == 0
+}
+
+test "developer tools menu item sends op 19" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"] }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, root.child("nav").child("menu"))
+    assert s.popup == MENU
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, root.child("body").child("overlay").child("popup").child("tools"))
+    assert s.popup == 0 && s.queue.len() == 1 && s.queue[0].op == 19
+}
+
+test "inspect keeps original page coordinates when the popup is clamped" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 720.0, 480.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], popup: PAGE_MENU, menu_x: 640.0, inspect_x: 640.0, menu_y: 400.0 }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let popup = scene.rect_of(root.child("body").child("overlay").child("popup")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert popup.x == 444.0 && popup.y == HEADER + 148.0
+    press(mut scene, mut s, root.child("body").child("overlay").child("popup").child("inspect"))
+    assert s.popup == 0 && s.queue.len() == 1
+    assert s.queue[0].op == 17 && s.queue[0].x == 640.0 && s.queue[0].y == 400.0
+}
+
+test "developer tools hotkeys route from the page and omnibox" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], url: "https://example.com/",
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let root = ui.key("root")
+    let field = root.child("nav").child("omnibox").child("url")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Focus the page's input bridge.
+    scene.input_with(mut s, .Down { x: 300.0, y: HEADER + 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 300.0, y: HEADER + 40.0 }, draw, on)
+    assert scene.focused() == root.child("body").child("content").child("page")
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .F { n: 12 } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 14
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 14
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'j' }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 15
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 27
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 16
+    // Escape cancels the picker while the page still owns the keyboard.
+    s.picking = true
+    s.queue.clear()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 18
+    s.picking = false
+    // Escape also closes an open popup while the page still owns the keyboard.
+    s.popup = PAGE_MENU
+    s.queue.clear()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.popup == 0 && s.queue.len() == 0
+    // Ctrl+L focuses the omnibox; DevTools chords still route, and Escape cancels the picker.
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true } }, draw, on)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert scene.focused() == field && s.queue.len() == 0
+    scene.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert s.queue.len() == 0
+    scene.input_with(mut s, .Key { key: .F { n: 12 } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 14
+    s.queue.clear()
+    scene.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 16
+    s.picking = true
+    s.queue.clear()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 18
+}
+
+priv fn splitter_id() -> ui.Id {
+    ui.key("root").child("body").child("dock_region").child("dock").child("splitter")
+}
+
+priv fn pane_id() -> ui.Id {
+    ui.key("root").child("body").child("dock_region").child("dock").child("pane")
+}
+
+test "DevTools dock right reserves a body pane and preserves page-relative input" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], dock: DOCK_RIGHT, dock_width: 360.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let splitter = scene.rect_of(splitter_id()) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    assert page.x == 0.0 && page.y == HEADER && page.w == 754.0 && page.h == 674.0
+    assert splitter.x == 754.0 && splitter.y == HEADER && splitter.w == DOCK_SPLITTER && splitter.h == 674.0
+    assert pane.x == 760.0 && pane.y == HEADER && pane.w == 360.0 && pane.h == 674.0
+    assert page.x + page.w == splitter.x && splitter.x + splitter.w == pane.x
+    assert pane.y > 40.0 && pane.y + pane.h == 760.0
+    let menu = scene.rect_of(root.child("nav").child("menu")) ?? empty
+    let back = scene.rect_of(root.child("nav").child("back")) ?? empty
+    assert menu.x + menu.w == 1114.0 && back.y == 46.0 && back.h == 34.0
+    // Toolbar controls stay above the pane and responsive.
+    press(mut scene, mut s, root.child("nav").child("menu"))
+    assert s.popup == MENU
+    s.popup = 0
+    s.queue.clear()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x: 500.0, y: HEADER + 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 500.0, y: HEADER + 40.0 }, draw, on)
+    assert s.queue.len() >= 2
+    assert s.queue[0].op == 20 && s.queue[0].x == 500.0 && s.queue[0].y == 40.0
+    assert s.queue[1].op == 21 && s.queue[1].x == 500.0 && s.queue[1].y == 40.0
+    for i in 2..s.queue.len() { assert s.queue[i].op == 31 }
+    // The native pane area does not leak pointer input to the page underneath.
+    s.queue.clear()
+    scene.input_with(mut s, .Down { x: 900.0, y: HEADER + 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 900.0, y: HEADER + 40.0 }, draw, on)
+    assert s.queue.len() == 0
+}
+
+test "DevTools dock follows dynamic window resizes" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], panel: BOOKMARKS, dock: DOCK_RIGHT, dock_width: 360.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Resize { width: 720.0, height: 480.0 }, draw, on)
+    s.view_w = 720.0
+    s.view_h = 480.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let library = scene.rect_of(root.child("body").child("content").child("library")) ?? empty
+    let splitter = scene.rect_of(splitter_id()) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    assert page.x == 0.0 && page.y == HEADER && page.w == 74.0 && page.h == 394.0
+    assert library.x == 74.0 && library.w == SIDE && library.h == 394.0
+    assert splitter.x == 354.0 && splitter.w == DOCK_SPLITTER && splitter.h == 394.0
+    assert pane.x == 360.0 && pane.w == 360.0 && pane.h == 394.0 && pane.x + pane.w == 720.0
+    s.dock = DOCK_BOTTOM
+    s.dock_height = 220.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bpage = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let blibrary = scene.rect_of(root.child("body").child("content").child("library")) ?? empty
+    let bsplitter = scene.rect_of(splitter_id()) ?? empty
+    let bpane = scene.rect_of(pane_id()) ?? empty
+    assert bpage.w == 440.0 && bpage.h == 168.0 && blibrary.h == 168.0
+    assert bsplitter.y == 254.0 && bsplitter.w == 720.0 && bsplitter.h == DOCK_SPLITTER
+    assert bpane.y == 260.0 && bpane.w == 720.0 && bpane.h == 220.0 && bpane.y + bpane.h == 480.0
+}
+
+test "DevTools dock bottom keeps library and toolbar controls usable" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], panel: BOOKMARKS, dock: DOCK_BOTTOM, dock_height: 220.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 840.0, h: 674.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let library = scene.rect_of(root.child("body").child("content").child("library")) ?? empty
+    let splitter = scene.rect_of(splitter_id()) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    assert page.x == 0.0 && page.y == HEADER && page.w == 840.0 && page.h == 448.0
+    assert library.x == 840.0 && library.y == HEADER && library.w == SIDE && library.h == 448.0
+    assert splitter.x == 0.0 && splitter.y == 534.0 && splitter.w == 1120.0 && splitter.h == DOCK_SPLITTER
+    assert pane.x == 0.0 && pane.y == 540.0 && pane.w == 1120.0 && pane.h == 220.0
+    assert page.y + page.h == splitter.y && splitter.y + splitter.h == pane.y && pane.y + pane.h == 760.0
+    press(mut scene, mut s, root.child("body").child("content").child("library").child("heading").child("close"))
+    assert s.panel == 0
+    s.queue.clear()
+    scene.input_with(mut s, .Down { x: 500.0, y: HEADER + 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 500.0, y: HEADER + 40.0 }, draw, on)
+    assert s.queue.len() >= 2
+    assert s.queue[0].op == 20 && s.queue[0].x == 500.0 && s.queue[0].y == 40.0
+    for i in 1..s.queue.len() { assert s.queue[i].op == 21 || s.queue[i].op == 31 }
+    // The bottom drawer does not leak pointer input to the page underneath.
+    s.queue.clear()
+    scene.input_with(mut s, .Down { x: 500.0, y: 600.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 500.0, y: 600.0 }, draw, on)
+    assert s.queue.len() == 0
+}
+
+test "dragging the DevTools splitter resizes right and bottom docks with Chromium clamps" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], dock: DOCK_RIGHT, dock_width: 360.0, view_w: 1120.0, view_h: 760.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let r = scene.rect_of(splitter_id()) ?? empty
+    let x = r.x + r.w * 0.5
+    let y = r.y + 40.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Move { x: x - 60.0, y }, draw, on)
+    scene.input_with(mut s, .Up { x: x - 60.0, y }, draw, on)
+    assert s.dock_width == 420.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    assert page.w == 694.0 && pane.x == 700.0 && pane.w == 420.0
+    // Overshooting toward the page clamps at Chromium's 250 DIP minimum.
+    let r2 = scene.rect_of(splitter_id()) ?? empty
+    let x2 = r2.x + r2.w * 0.5
+    scene.input_with(mut s, .Down { x: x2, y }, draw, on)
+    scene.input_with(mut s, .Move { x: x2 + 2000.0, y }, draw, on)
+    scene.input_with(mut s, .Up { x: x2 + 2000.0, y }, draw, on)
+    assert s.dock_width == DOCK_MIN_WIDTH
+    s.dock = DOCK_BOTTOM
+    s.dock_height = 220.0
+    s.queue.clear()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rs = scene.rect_of(splitter_id()) ?? empty
+    let sx = 500.0
+    let sy = rs.y + rs.h * 0.5
+    scene.input_with(mut s, .Down { x: sx, y: sy }, draw, on)
+    scene.input_with(mut s, .Move { x: sx, y: sy - 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: sx, y: sy - 40.0 }, draw, on)
+    assert s.dock_height == 260.0
+}
+
+test "DevTools dock respects bookmarks bar and restores viewport on close" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], saved: ["https://example.com/"], panel: BOOKMARKS,
+        dock: DOCK_RIGHT, dock_width: 360.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 640.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let frame = scene.rect_of(root.child("frame")) ?? empty
+    let nav = scene.rect_of(root.child("nav")) ?? empty
+    let bookmarks = scene.rect_of(root.child("bookmarks")) ?? empty
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let library = scene.rect_of(root.child("body").child("content").child("library")) ?? empty
+    let splitter = scene.rect_of(splitter_id()) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    assert frame.y == 0.0 && frame.h == 40.0
+    assert nav.y == 40.0 && nav.h == 46.0
+    assert bookmarks.y == 86.0 && bookmarks.h == BOOKMARK_BAR
+    assert page.y == HEADER + BOOKMARK_BAR && page.h == 640.0 && page.w == 474.0
+    assert library.x == 474.0 && library.y == 120.0 && library.w == SIDE && library.h == 640.0
+    assert splitter.x == 754.0 && splitter.y == 120.0 && splitter.w == DOCK_SPLITTER && splitter.h == 640.0
+    assert pane.x == 760.0 && pane.y == 120.0 && pane.w == 360.0 && pane.h == 640.0
+    // The library close control stays usable beside a right-docked pane.
+    press(mut scene, mut s, root.child("body").child("content").child("library").child("heading").child("close"))
+    assert s.panel == 0
+    s.panel = BOOKMARKS
+    s.queue.clear()
+    // Closing DevTools removes the pane and restores the full page viewport.
+    s.dock = DOCK_NONE
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let restored = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let restored_library = scene.rect_of(root.child("body").child("content").child("library")) ?? empty
+    assert restored.x == 0.0 && restored.y == 120.0 && restored.w == 840.0 && restored.h == 640.0
+    assert restored_library.x == 840.0 && restored_library.y == 120.0 && restored_library.w == SIDE && restored_library.h == 640.0
+    assert scene.rect_of(splitter_id()) is .None && scene.rect_of(pane_id()) is .None
+}
+
+test "DevTools divider clamps at the minimum 500x320 window and restores on close" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 500.0, 320.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], dock: DOCK_RIGHT, dock_width: 0.0, view_w: 500.0, view_h: 320.0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 500.0, h: 234.0 } }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let splitter = scene.rect_of(splitter_id()) ?? empty
+    let pane = scene.rect_of(pane_id()) ?? empty
+    // Default one-third clamps up to Chromium's 250 DIP minimum.
+    assert page.w == 244.0 && page.h == 234.0 && page.y == HEADER
+    assert splitter.x == 244.0 && splitter.y == HEADER && splitter.w == DOCK_SPLITTER && splitter.h == 234.0
+    assert pane.x == 250.0 && pane.w == 250.0 && pane.y == HEADER && pane.h == 234.0
+    // Dragging left clamps the pane to width - splitter - 50 DIP page minimum.
+    let y = splitter.y + 40.0
+    let x = splitter.x + splitter.w * 0.5
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Move { x: x - 1000.0, y }, draw, on)
+    scene.input_with(mut s, .Up { x: x - 1000.0, y }, draw, on)
+    assert s.dock_width == 444.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page_max = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let splitter_max = scene.rect_of(splitter_id()) ?? empty
+    assert page_max.w == DOCK_MIN_PAGE && splitter_max.x == DOCK_MIN_PAGE && splitter_max.w == DOCK_SPLITTER
+    // Dragging right clamps back to Chromium's 250 DIP minimum.
+    let x2 = splitter_max.x + splitter_max.w * 0.5
+    scene.input_with(mut s, .Down { x: x2, y }, draw, on)
+    scene.input_with(mut s, .Move { x: x2 + 2000.0, y }, draw, on)
+    scene.input_with(mut s, .Up { x: x2 + 2000.0, y }, draw, on)
+    assert s.dock_width == DOCK_MIN_WIDTH
+    // Bottom drawer at the same minimum window: default 78 DIP, max 178, min 72.
+    s.dock = DOCK_BOTTOM
+    s.dock_height = 0.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bpage = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    let bsplit = scene.rect_of(splitter_id()) ?? empty
+    let bpane = scene.rect_of(pane_id()) ?? empty
+    assert bpage.w == 500.0 && bpage.h == 150.0
+    assert bsplit.x == 0.0 && bsplit.y == 236.0 && bsplit.w == 500.0 && bsplit.h == DOCK_SPLITTER
+    assert bpane.y == 242.0 && bpane.h == 78.0 && bpane.y + bpane.h == 320.0
+    let bx = 250.0
+    let by = bsplit.y + bsplit.h * 0.5
+    scene.input_with(mut s, .Down { x: bx, y: by }, draw, on)
+    scene.input_with(mut s, .Move { x: bx, y: by - 1000.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: bx, y: by - 1000.0 }, draw, on)
+    assert s.dock_height == 178.0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bsplit2 = scene.rect_of(splitter_id()) ?? empty
+    assert bsplit2.y == 136.0 && bsplit2.h == DOCK_SPLITTER
+    let by2 = bsplit2.y + bsplit2.h * 0.5
+    scene.input_with(mut s, .Down { x: bx, y: by2 }, draw, on)
+    scene.input_with(mut s, .Move { x: bx, y: by2 + 1000.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: bx, y: by2 + 1000.0 }, draw, on)
+    assert s.dock_height == DOCK_MIN_HEIGHT
+    // Closing restores the full page area.
+    s.dock = DOCK_NONE
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let restored = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+    assert restored.x == 0.0 && restored.y == HEADER && restored.w == 500.0 && restored.h == 234.0
+    assert scene.rect_of(splitter_id()) is .None && scene.rect_of(pane_id()) is .None
+}
+
+test "tab drag reorders with op 33, follows cursor and Escape cancels" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["A", "B", "C"], active: 0 }
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Below the 10 DIP threshold, release selects the pressed tab.
+    scene.input_with(mut s, .Down { x: 394.0, y: 20.0 }, draw, on)
+    scene.input_with(mut s, .Move { x: 396.0, y: 21.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 396.0, y: 21.0 }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 2 && s.queue[0].arg == 1
+    assert s.drag.phase is .Idle
+    s.queue.clear()
+    // Drag the active first tab over the second and then the third slot.
+    scene.input_with(mut s, .Down { x: 156.0, y: 20.0 }, draw, on)
+    assert s.drag.phase is .Pressed
+    scene.input_with(mut s, .Move { x: 400.0, y: 20.0 }, draw, on)
+    assert s.drag.phase is .Dragging && s.drag.destination == 1
+    scene.input_with(mut s, .Move { x: 632.0, y: 20.0 }, draw, on)
+    assert s.drag.destination == 2
+    // Siblings slide to the new slots over the 200 ms EASE_IN_OUT span.
+    let _ = tab_drag_advance(mut s.drag, s.drag.neighbor_start_ns + TAB_ANIMATION_NS)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let b = scene.rect_of(tabs_id().child("tab1")) ?? empty
+    let c = scene.rect_of(tabs_id().child("tab2")) ?? empty
+    let ghost = scene.rect_of(ui.key("root").child("frame").child("drag_layer").child("drag_tab")) ?? empty
+    assert b.x == 40.0 && c.x == 278.0
+    assert ghost.x == 516.0 && ghost.w == 232.0
+    scene.input_with(mut s, .Up { x: 632.0, y: 20.0 }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 33 && s.queue[0].arg == (2u64 << 32)
+    assert s.drag.phase is .Settling
+    // One late timer callback completes the settle from elapsed monotonic time.
+    let late = std.perf.now_ns() - TAB_ANIMATION_NS - 1_000_000u64
+    s.drag.ghost_start_ns = late
+    s.drag.neighbor_start_ns = late
+    for _ in 0..8 {
+        scene.input_with(mut s, .Tick { now_ns: 1_000_000_000u64 }, draw, on)
+    }
+    assert s.drag.phase is .Idle
+    // Escape during a drag cancels without a controller action and restores the strip order.
+    let scene2 = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene2.prefer(.Instant)
+    let s2 = State { tabs: ["A", "B", "C"], active: 0 }
+    let _ = scene2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    scene2.input_with(mut s2, .Down { x: 156.0, y: 20.0 }, draw, on)
+    scene2.input_with(mut s2, .Move { x: 632.0, y: 20.0 }, draw, on)
+    assert s2.drag.destination == 2
+    scene2.input_with(mut s2, .Key { key: .Escape }, draw, on)
+    assert s2.queue.len() == 0 && s2.drag.destination == 0 && s2.drag.phase is .Settling
+    scene2.invalidate()
+    let _ = scene2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    let b2 = scene2.rect_of(tabs_id().child("tab1")) ?? empty
+    let c2 = scene2.rect_of(tabs_id().child("tab2")) ?? empty
+    assert b2.x == 278.0 && c2.x == 516.0
+}
+
+test "Escape cancels tab drag while page owns keyboard and close keeps priority" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["A", "B", "C"], active: 0,
+        image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }), bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let root = ui.key("root")
+    let page = root.child("body").child("content").child("page")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x: 300.0, y: HEADER + 40.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 300.0, y: HEADER + 40.0 }, draw, on)
+    assert scene.focused() == page
+    s.queue.clear()
+    scene.input_with(mut s, .Down { x: 156.0, y: 20.0 }, draw, on)
+    scene.input_with(mut s, .Move { x: 632.0, y: 20.0 }, draw, on)
+    assert s.drag.destination == 2
+    scene.input_with(mut s, .Focus { id: page }, draw, on)
+    assert scene.focused() == page
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert s.queue.len() == 0
+    assert s.drag.phase is .Settling
+    assert s.drag.destination == 0
+    // The close button stays its own control: pressing it and moving far starts no drag.
+    let scene2 = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene2.prefer(.Instant)
+    let s2 = State { tabs: ["A", "B"], active: 1 }
+    let _ = scene2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let close = scene2.rect_of(tabs_id().child("tab1").child("close")) ?? empty
+    let cx = close.x + close.w * 0.5
+    let cy = close.y + close.h * 0.5
+    scene2.input_with(mut s2, .Down { x: cx, y: cy }, draw, on)
+    scene2.input_with(mut s2, .Move { x: cx - 100.0, y: cy }, draw, on)
+    scene2.input_with(mut s2, .Up { x: cx - 100.0, y: cy }, draw, on)
+    assert s2.drag.phase is .Idle && s2.queue.len() == 0
+    press(mut scene2, mut s2, tabs_id().child("tab1").child("close"))
+    assert s2.queue.len() == 1 && s2.queue[0].op == 3 && s2.queue[0].arg == 1
+}
+
+test "a press during tab settlement finishes the old motion and is not swallowed" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["A", "B", "C"], active: 0 }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Start a drag from tab 0 to slot 2 and release into the settle animation.
+    scene.input_with(mut s, .Down { x: 156.0, y: 20.0 }, draw, on)
+    scene.input_with(mut s, .Move { x: 632.0, y: 20.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 632.0, y: 20.0 }, draw, on)
+    assert s.drag.phase is .Settling
+    s.queue.clear()
+    // Pressing sibling tab 1 during settlement finishes the old motion instead of swallowing the press.
+    scene.input_with(mut s, .Down { x: 394.0, y: 20.0 }, draw, on)
+    assert s.drag.phase is .Pressed && s.drag.source == 1
+    assert !s.drag.ghost_active && !s.drag.neighbor_active
+    scene.input_with(mut s, .Up { x: 394.0, y: 20.0 }, draw, on)
+    assert s.queue.len() == 1 && s.queue[0].op == 2 && s.queue[0].arg == 1
+    assert s.drag.phase is .Idle
+    // Pressing the settling ghost keeps capture and starts a new drag.
+    let scene2 = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene2.prefer(.Instant)
+    let s2 = State { tabs: ["A", "B", "C"], active: 0 }
+    let _ = scene2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    scene2.input_with(mut s2, .Down { x: 394.0, y: 20.0 }, draw, on)
+    scene2.input_with(mut s2, .Move { x: 690.0, y: 20.0 }, draw, on)
+    scene2.input_with(mut s2, .Up { x: 690.0, y: 20.0 }, draw, on)
+    assert s2.drag.phase is .Settling && s2.drag.source == 1
+    s2.queue.clear()
+    scene2.invalidate()
+    let _ = scene2.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    scene2.input_with(mut s2, .Down { x: 650.0, y: 20.0 }, draw, on)
+    assert s2.drag.phase is .Pressed && s2.drag.on_ghost && s2.drag.source == 1
+    scene2.input_with(mut s2, .Move { x: 150.0, y: 20.0 }, draw, on)
+    assert s2.drag.phase is .Dragging && s2.drag.destination == 0
+    scene2.input_with(mut s2, .Up { x: 150.0, y: 20.0 }, draw, on)
+    assert s2.queue.len() == 1 && s2.queue[0].op == 33 && s2.queue[0].arg == 1u64
 }
