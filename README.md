@@ -6,7 +6,9 @@ The [Windows engine build and tests](https://github.com/notBlubbll/blood-browser
 
 ## Blood Desktop
 
-Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml). Extract the archive and the ZIP inside it, then open `blood-desktop.exe`. Keep the two executables together. Blood renders the pages. A native Rust/egui window displays the active tab through shared memory and provides navigation, search, bookmarks and session history. See the [desktop guide](docs/desktop.md) for builds, keyboard shortcuts, the Blood UI evaluation and limitations.
+Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml). Extract the archive and the ZIP inside it, then open `blood-desktop.exe`. Keep the files together.
+
+[Blood UI](desktop/ui/main.blood) draws the native Windows shell, including tabs, the address field, bookmarks and history. Blood Browser renders pages. A Rust controller manages the running engine and transfers frames through shared memory. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, keyboard shortcuts and limitations.
 
 ## Run the CDP server separately
 

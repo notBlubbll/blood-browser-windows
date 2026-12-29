@@ -2,6 +2,11 @@
 /work/
 /out/
 /desktop/target/
+/desktop/ui/.blood/
+/desktop/ui/lib/
+/desktop/ui/*.exe
+/tests/blood-ui/.blood/
+/tests/blood-ui/*.exe
 node_modules/
 __pycache__/
 *.pyc

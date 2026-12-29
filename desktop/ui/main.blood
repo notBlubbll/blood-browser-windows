@@ -1,0 +1,348 @@
+/// Windows shell. The controller owns the CDP connection, never the window.
+namespace blood_desktop
+
+extern service Controller {
+    fn start() -> u64 = "shell_start";
+    fn stop() = "shell_stop";
+    fn poll(w: u64, h: u64) -> u64 = "shell_poll";
+    fn value(key: u64) -> u64 = "shell_value";
+    fn read(key: u64, index: u64, mut dst: [u8]) -> u64 = "shell_read";
+    fn action(op: u64, arg: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u64, text: [u8]) = "shell_action";
+}
+
+const HEADER: f32 = 94.0
+const FOOTER: f32 = 28.0
+const SIDE: f32 = 280.0
+
+struct Action {
+    op: u64
+    arg: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    mods: u64 = 0
+    text: str = ""
+}
+
+enum Msg {
+    New, Close, Back, Forward, Reload, Home, Go, Focus, Reset, Star, Cycle
+    Select(u64), Show(u64), Visit(u64), Edit(ui.FieldChange), Send(Action)
+}
+
+struct State {
+    address: ui.TextField = ui.TextField {}
+    url: str = ""
+    tabs: Vec<str> = []
+    active: u64 = 0
+    panel: u64 = 0
+    entries: Vec<str> = []
+    starred: bool = false
+    status: str = "Starting..."
+    frame: u64 = 0
+    image: ui.ImageId = ui.ImageId.none()
+    queue: Vec<Action> = []
+}
+
+priv fn shortened(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    "${text[..end]}…"
+}
+
+priv fn page_size(w: f32, h: f32, panel: u64) -> ui.Size {
+    let aside: f32 = if panel > 0 { SIDE } else { 0.0 }
+    ui.Size { w: std.num.clamp(w - aside, 1.0, 4096.0), h: std.num.clamp(h - HEADER - FOOTER, 1.0, 4096.0) }
+}
+
+priv fn key_action(k: ui.KeyIn, down: bool, mods: u64) -> ui.Reply<Msg> {
+    let code: u64 = 0
+    let text: str = ""
+    match k {
+        .Char { ch } => {
+            if mods & 2 != 0 && (ch is 'l' | 't' | 'w' | 'r' | 'h' | 'd') { return .Pass }
+            if mods & 2 != 0 && ch == 'v' && down { return .Send(.Send(Action { op: 28 })) }
+            if mods & 2 != 0 && ch == 'c' && down { return .Send(.Send(Action { op: 27 })) }
+            code = if ch >= 'a' && ch <= 'z' { ch.to_u64() - 32 } else { ch.to_u64() }
+            text.push_char(std.text.Char.check(ch) ?? return .Pass)
+        }
+        .Enter => { code = 13; text = "Enter" }
+        .Space => { code = 32; text = " " }
+        .Tab => { if mods & 2 != 0 { return .Pass }; code = 9; text = "Tab" }
+        .Backspace => { code = 8; text = "Backspace" }
+        .Escape => { code = 27; text = "Escape" }
+        .Delete => { code = 46; text = "Delete" }
+        .Home => { code = 36; text = "Home" }
+        .End => { code = 35; text = "End" }
+        .PageUp => { code = 33; text = "PageUp" }
+        .PageDown => { code = 34; text = "PageDown" }
+        .Left => { if mods & 1 != 0 { return .Pass }; code = 37; text = "ArrowLeft" }
+        .Up => { code = 38; text = "ArrowUp" }
+        .Right => { if mods & 1 != 0 { return .Pass }; code = 39; text = "ArrowRight" }
+        .Down => { code = 40; text = "ArrowDown" }
+        _ => return .Pass
+    }
+    .Send(.Send(Action { op: if down { 25 } else { 26 }, arg: code, text: move text, mods }))
+}
+
+priv fn page_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods: u64 = 0
+    if e.mods.opt { mods += 1 }
+    if e.mods.cmd { mods += 2 }
+    if e.mods.ctrl { mods += 4 }
+    if e.mods.shift { mods += 8 }
+    let x = e.x
+    let y = e.y
+    match move e.kind {
+        .Down { clicks, .. } => .Send(.Send(Action { op: 20, arg: clicks.to_u64(), x, y, mods }))
+        .Up { .. } => .Send(.Send(Action { op: 21, x, y, mods }))
+        .Move => .Send(.Send(Action { op: 22, x, y, mods }))
+        .Wheel { dx, dy, .. } => .Send(.Send(Action { op: 23, x, y, dx, dy, mods }))
+        .Text { text } => .Send(.Send(Action { op: 24, text: move text }))
+        .Key { key, .. } => key_action(key, true, mods)
+        .KeyUp { key } => key_action(key, false, mods)
+        .Cancel => .Send(.Send(Action { op: 21, x: -1.0, y: -1.0 }))
+        _ => .Pass
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let size = page_size(width, v.height(), s.panel)
+    let base = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x191820, 1.0)) })
+    let strip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x292832, 1.0)) })
+    let button = ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0), radius: 7.0
+        bg: .Some(ui.Color.from_rgb(0x353440, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x494754, 1.0))
+        color: .Some(ui.Color.from_rgb(0xfaf8fa, 1.0))
+    }
+    let normal = v.style(button)
+    let primary = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xc32649, 1.0)), ..button })
+    let dim = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xbcb9c9, 1.0)) })
+    let field = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17161e, 1.0)), radius: 8.0, pad: ui.Insets.xy(12.0, 5.0) })
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'l' }, ctrl, .Focus)
+    v.key(.Char { ch: 't' }, ctrl, .New)
+    v.key(.Char { ch: 'w' }, ctrl, .Close)
+    v.key(.Char { ch: 'r' }, ctrl, .Reload)
+    v.key(.Char { ch: 'd' }, ctrl, .Star)
+    v.key(.Char { ch: 'h' }, ctrl, .Show(2))
+    v.key(.Tab, ctrl, .Cycle)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.F { n: 5 }, ui.Mods {}, .Reload)
+    v.col("root", ui.Box { h: .Fill, style: base, gap: 0.0 }) { mut v =>
+        v.row("tabs", ui.Box { h: .Fixed(44.0), pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("brand", "BLOOD", dim)
+            let count = std.num.max(1u64, (std.f32.max(1.0, width - 260.0) / 182.0).to_u64())
+            let first = if s.active >= count { s.active - count + 1 } else { 0u64 }
+            if first > 0 { v.button_styled("prev", "‹", normal, .Select(first - 1)) }
+            for i in first..std.num.min(s.tabs.len(), first + count) {
+                let style = if i == s.active { primary } else { normal }
+                v.button_styled("tab$i", shortened(s.tabs[i], 15), style, .Select(i))
+            }
+            if first + count < s.tabs.len() { v.button_styled("next", "›", normal, .Select(first + count)) }
+            v.button_styled("add", "+", normal, .New)
+            v.space()
+            v.button_styled("close", "Close tab", normal, .Close)
+        }
+        v.row("nav", ui.Box { h: .Fixed(50.0), style: strip, pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.button_styled("back", "←", normal, .Back)
+            v.button_styled("forward", "→", normal, .Forward)
+            v.button_styled("reload", "Reload", normal, .Reload)
+            v.button_styled("home", "Home", normal, .Home)
+            v.text_field("url", "Address or search", s.address, ui.FieldSpec { style: field }, |move change| .Edit(move change))
+            v.on_key(.Enter, ui.Mods {}, .Go)
+            v.on_key(.Escape, ui.Mods {}, .Reset)
+            v.button_styled("go", "Go", primary, .Go)
+            v.button_styled("save", if s.starred { "Unsave" } else { "Save" }, normal, .Star)
+            v.button_styled("bookmarks", "Bookmarks", normal, .Show(1))
+            v.button_styled("history", "History", normal, .Show(2))
+        }
+        v.row("body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            if s.image.is_none() {
+                v.rect("empty", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) })
+            } else {
+                v.image("page", size, s.image)
+                v.on_input(page_input)
+            }
+            if s.panel > 0 {
+                v.scroll("library", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets.all(10.0), gap: 6.0, style: strip }) { mut v =>
+                    if s.entries.is_empty() { v.label("No entries yet") }
+                    for i in 0..s.entries.len() {
+                        v.button_styled("entry$i", shortened(s.entries[i], 26), normal, .Visit(i))
+                    }
+                }
+            }
+        }
+        v.row("status", ui.Box { h: .Fixed(FOOTER), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
+            v.text("state", "Blood UI   /   ${shortened(s.status, 56)}", dim)
+            v.space()
+            v.text("warning", "Experimental   /   No sandbox", dim)
+        }
+    }
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Edit(change) => { let _ = s.address.apply_change(change) }
+        .Focus => { s.address.select_all(); cmds.focus(ui.key("root").child("nav").child("url")) }
+        .Reset => { s.address.set(s.url); cmds.focus(ui.Id.none()) }
+        .Go => { s.queue.push(Action { op: 7, text: s.address.value.clone() }); cmds.focus(ui.Id.none()) }
+        .New => s.queue.push(Action { op: 1 })
+        .Select(i) => s.queue.push(Action { op: 2, arg: i })
+        .Close => s.queue.push(Action { op: 3, arg: s.active })
+        .Cycle => if !s.tabs.is_empty() { s.queue.push(Action { op: 2, arg: (s.active + 1) % s.tabs.len() }) }
+        .Back => s.queue.push(Action { op: 4 })
+        .Forward => s.queue.push(Action { op: 5 })
+        .Reload => s.queue.push(Action { op: 6 })
+        .Star => s.queue.push(Action { op: 8 })
+        .Home => s.queue.push(Action { op: 9 })
+        .Show(panel) => {
+            s.panel = if s.panel == panel { 0 } else { panel }
+            s.queue.push(Action { op: 0 })
+        }
+        .Visit(i) => if i < s.entries.len() {
+            s.queue.push(Action { op: 7, text: s.entries[i].clone() })
+            s.panel = 0
+        }
+        .Send(a) => s.queue.push(move a)
+    }
+    move cmds
+}
+
+priv fn label(key: u64, i: u64, mut buf8: buf<u8>) -> str needs { Controller } {
+    let n = {
+        let bytes = std.buf.slice_u8_mut(mut buf8, 0, 16384)
+        Controller.read(key, i, mut bytes)
+    }
+    std.text.from_utf8_slice(std.buf.slice_u8(buf8, 0, n)) ?? ""
+}
+
+priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pixels: buf<u8>) -> bool needs { Controller, ui.WindowHost } {
+    if Controller.value(10) != 0 {
+        let selection = label(6, 0, mut scratch)
+        if !selection.is_empty() { let _ = window.clipboard_write(selection) }
+    }
+    let url = label(0, 0, mut scratch)
+    let active = Controller.value(1)
+    if s.url != url || s.active != active {
+        s.url = move url
+        s.address.set(s.url)
+        s.active = active
+    }
+    s.tabs.clear()
+    for i in 0..Controller.value(0) { s.tabs.push(label(1, i, mut scratch)) }
+    s.status = label(2, 0, mut scratch)
+    s.starred = Controller.value(5) != 0
+    s.entries.clear()
+    if s.panel > 0 {
+        for i in 0..std.num.min(Controller.value(5 + s.panel), 200u64) {
+            s.entries.push(label(2 + s.panel, i, mut scratch))
+        }
+    }
+    let frame = Controller.value(2)
+    let w = Controller.value(3)
+    let h = Controller.value(4)
+    if w == 0 || h == 0 { s.image = ui.ImageId.none(); return true }
+    if s.frame == frame { return true }
+    if w > 4096 || h > 4096 { return false }
+    let n = w * h * 4
+    if pixels.len() < n { pixels = std.buf.filled<u8>(n, 0u8) }
+    let data = std.buf.slice_u8_mut(mut pixels, 0, n)
+    if Controller.read(5, 0, mut data) != n { return false }
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    if !window.upload_external(slot, data, w, h, ui.PixelOrder.Rgba8) { return false }
+    s.image = ui.ImageId.external(slot)
+    s.frame = frame
+    true
+}
+
+priv fn run() -> u8 needs { Controller, ui.WindowHost } {
+    let window = ui.Window.open(1120.0, 760.0, "Blood Desktop", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !window.is_open() { return 2u8 }
+    defer { window.close() }
+    let _ = window.set_min_size(720.0, 360.0)
+    let test_mode = Controller.start() != 0
+    defer { Controller.stop() }
+    let scene = ui.Scene.open<Msg>(1024u64, 1120.0, 760.0)
+    let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let s = State {}
+    let scratch = std.buf.filled<u8>(16384, 0u8)
+    let pixels = std.buf.new<u8>()
+    let text = ui.OutlineText { advance: 8.5 }
+    let phase: u64 = 0
+    let before: u64 = 0
+    let start = std.perf.now_ns()
+    scene.input_with(mut s, .Tick { now_ns: start }, draw, on)
+    loop {
+        for a in s.queue {
+            if a.op == 28 {
+                if window.clipboard_read() is .Some(t) { Controller.action(24, 0, 0.0, 0.0, 0.0, 0.0, 0, t) }
+            } else {
+                Controller.action(a.op, a.arg, a.x, a.y, a.dx, a.dy, a.mods, a.text)
+            }
+        }
+        s.queue.clear()
+        let vp = scene.vp()
+        let size = page_size(vp.w, vp.h, s.panel)
+        let result = Controller.poll(size.w.to_u64(), size.h.to_u64())
+        if result == 2 { break }
+        if result == 1 {
+            if !update(mut s, mut window, mut scratch, mut pixels) { return 3u8 }
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(s, mut window, draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = window.present(mut scene, kind, scene.wants_frame()) }
+        if test_mode {
+            if std.perf.now_ns() - start > 30_000_000_000 {
+                scene.invalidate()
+                let capture = scene.step_host_with(s, mut window, draw)
+                let _ = window.present_offscreen(mut scene, capture, false)
+                let _ = window.screenshot("blood-ui-failure.png")
+                return (10u64 + phase).to_u8()
+            }
+            if phase == 0 && !s.image.is_none() && s.url.starts_with("data:") {
+                scene.input_with(mut s, .Down { x: 60.0, y: HEADER + 30.0 }, draw, on)
+                scene.input_with(mut s, .Up { x: 60.0, y: HEADER + 30.0 }, draw, on)
+                scene.input_with(mut s, .Commit { text: "Blood" }, draw, on)
+                scene.input_with(mut s, .Wheel { x: 60.0, y: HEADER + 30.0, dy: 180.0 }, draw, on)
+                s.queue.push(Action { op: 90 })
+                phase = 1
+            } else if phase == 1 && Controller.value(8) == 1 {
+                scene.input_with(mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } }, draw, on)
+                phase = 2
+            } else if phase == 2 && s.tabs.len() == 2 && !s.image.is_none() && s.url == "blood://newtab" {
+                before = s.frame
+                scene.input_with(mut s, .Key { key: .Char { ch: 'l' }, mods: ui.Mods { cmd: true } }, draw, on)
+                scene.input_with(mut s, .Commit { text: "about:blank" }, draw, on)
+                scene.input_with(mut s, .Key { key: .Enter }, draw, on)
+                phase = 3
+            } else if phase == 3 && s.url == "about:blank" && s.frame > before {
+                before = s.frame
+                scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { opt: true } }, draw, on)
+                phase = 4
+            } else if phase == 4 && s.url == "blood://newtab" && s.frame > before {
+                scene.invalidate()
+                let capture = scene.step_host_with(s, mut window, draw)
+                let _ = window.present_offscreen(mut scene, capture, false)
+                if !window.screenshot("blood-ui-smoke.png") { return 4u8 }
+                return 0u8
+            }
+        }
+        let batch = std.buf.slice_mut(mut events, 0, 64)
+        if !window.poll_inputs_with(12, mut batch, mut scene, mut s, text, draw, on) { break }
+    }
+    if test_mode { 5u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Controller } { run() }
+}
+
+test "library and frame dimensions" {
+    let size = page_size(1120.0, 760.0, 1)
+    assert size.w == 840.0 && size.h == 638.0
+    assert page_size(1320.0, 900.0, 0).w == 1320.0
+}

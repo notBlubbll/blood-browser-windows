@@ -42,8 +42,11 @@ fn main() -> eframe::Result {
                 s.visuals.override_text_color = Some(Color32::from_rgb(235, 232, 240));
                 s.spacing.item_spacing = vec2(5., 4.);
             });
+            let wake = ctx.clone();
             Ok(Box::new(Desktop {
-                browser: Browser::new(ctx, start),
+                browser: Browser::new(start, move || wake.request_repaint()),
+                texture: None,
+                rendered: 0,
                 input: Default::default(),
                 focus: false,
                 panel: None,
@@ -79,6 +82,8 @@ fn icon() -> IconData {
 
 struct Desktop {
     browser: Browser,
+    texture: Option<TextureHandle>,
+    rendered: u64,
     input: input::Input,
     focus: bool,
     panel: Option<bool>,
@@ -389,7 +394,29 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.browser.drain(ctx);
+        if self.browser.drain() {
+            ctx.request_repaint();
+        }
+        if self.browser.closed {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if let Some(text) = self.browser.clipboard.take() {
+            ctx.copy_text(text);
+        }
+        if let Some(p) = &self.browser.pixels {
+            if self.rendered != self.browser.frames {
+                let image = ColorImage::from_rgba_premultiplied(p.size, &p.rgba);
+                if let Some(tex) = &mut self.texture {
+                    tex.set(image, TextureOptions::LINEAR);
+                } else {
+                    self.texture =
+                        Some(ctx.load_texture("viewport", image, TextureOptions::LINEAR));
+                }
+                self.rendered = self.browser.frames;
+            }
+        } else {
+            self.texture = None;
+        }
         self.shortcuts(ctx);
         TopBottomPanel::top("tabs")
             .exact_height(42.)
@@ -462,7 +489,7 @@ impl eframe::App for Desktop {
                         ui.spinner();
                         ui.small("Loading");
                     } else {
-                        ui.small(if b.texture.is_none() {
+                        ui.small(if b.pixels.is_none() {
                             "Blood Desktop"
                         } else if b.direct {
                             "Blood  ·  Shared RGBA"
@@ -490,7 +517,7 @@ impl eframe::App for Desktop {
                 b.resize(size);
                 if !b.fatal.is_empty() {
                     ui.centered_and_justified(|ui| ui.colored_label(ACCENT, &b.fatal));
-                } else if let Some(tex) = &b.texture {
+                } else if let Some(tex) = self.texture.as_ref().filter(|_| b.pixels.is_some()) {
                     ui.painter().image(
                         tex.id(),
                         r,

@@ -3,7 +3,6 @@ use crate::{
     surface::{self, Surface},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use eframe::egui::{self, TextureHandle, TextureOptions};
 use serde_json::{json, Value};
 use std::{collections::HashMap, env, fs, path::PathBuf};
 
@@ -81,7 +80,9 @@ pub struct Browser {
     pub address: String,
     pub editing: bool,
     pub size: [usize; 2],
-    pub texture: Option<TextureHandle>,
+    pub pixels: Option<surface::Bitmap>,
+    pub clipboard: Option<String>,
+    pub closed: bool,
     pub direct: bool,
     pub frames: u64,
     pub fatal: String,
@@ -98,19 +99,21 @@ fn store() -> Option<PathBuf> {
 }
 
 impl Browser {
-    pub fn new(ctx: &egui::Context, start: String) -> Self {
+    pub fn new(start: String, wake: impl Fn() + Send + 'static) -> Self {
         let bookmarks = store()
             .and_then(|p| fs::read(p).ok())
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default();
         Self {
-            engine: Engine::launch(ctx.clone()),
+            engine: Engine::launch(wake),
             tabs: vec![],
             active: 0,
             address: String::new(),
             editing: false,
             size: [1080, 640],
-            texture: None,
+            pixels: None,
+            clipboard: None,
+            closed: false,
             direct: false,
             frames: 0,
             fatal: String::new(),
@@ -216,7 +219,7 @@ impl Browser {
         self.active = i;
         self.editing = false;
         self.address = self.current();
-        self.texture = None;
+        self.pixels = None;
         self.surface = None;
         self.direct = false;
         if self.tabs[i].sid.is_empty() {
@@ -269,7 +272,7 @@ impl Browser {
             self.address = url.into();
         }
     }
-    fn event(&mut self, ctx: &egui::Context, v: Value) {
+    fn event(&mut self, v: Value) {
         let p = &v["params"];
         let sid = v["sessionId"].as_str().unwrap_or("");
         let tab = self
@@ -315,7 +318,7 @@ impl Browser {
                 }
                 Some(Request::Copy) => {
                     if let Some(text) = reply["result"]["value"].as_str() {
-                        ctx.copy_text(text.to_owned());
+                        self.clipboard = Some(text.to_owned());
                     }
                 }
                 Some(Request::Check) => self.check = reply["result"]["value"].clone(),
@@ -375,9 +378,8 @@ impl Browser {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == p["targetId"]) {
                     self.tabs.remove(i);
                     if self.tabs.is_empty() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.closed = true;
                     } else if self.active == i {
-                        self.texture = None;
                         self.surface = None;
                         self.activate(i.min(self.tabs.len() - 1));
                     } else if self.active > i {
@@ -400,12 +402,7 @@ impl Browser {
                         surface::png_frame(p)
                     };
                     if let Some(image) = image {
-                        if let Some(tex) = &mut self.texture {
-                            tex.set(image, TextureOptions::LINEAR);
-                        } else {
-                            self.texture =
-                                Some(ctx.load_texture("viewport", image, TextureOptions::LINEAR));
-                        }
+                        self.pixels = Some(image);
                         self.direct = raw;
                         self.frames += 1;
                     } else {
@@ -445,14 +442,14 @@ impl Browser {
             }
         }
     }
-    pub fn drain(&mut self, ctx: &egui::Context) {
-        for _ in 0..256 {
+    pub fn drain(&mut self) -> bool {
+        for i in 0..256 {
             let Ok(v) = self.engine.events.try_recv() else {
-                return;
+                return i != 0;
             };
-            self.event(ctx, v);
+            self.event(v);
         }
-        ctx.request_repaint();
+        true
     }
 }
 

@@ -1,5 +1,4 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use eframe::egui::ColorImage;
 use serde_json::Value;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE},
@@ -11,6 +10,11 @@ use windows_sys::Win32::{
 
 pub const LIMIT: usize = 4096;
 const CAPACITY: usize = LIMIT * LIMIT * 4;
+
+pub struct Bitmap {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
 
 // Each activation gets a fresh mapping. The renderer writes one frame and
 // waits for the UI's acknowledgement before reusing its storage.
@@ -53,7 +57,7 @@ impl Surface {
         }
     }
 
-    pub fn image(&self, params: &Value) -> Option<ColorImage> {
+    pub fn image(&self, params: &Value) -> Option<Bitmap> {
         if params["bloodSurface"].as_str()? != self.key {
             return None;
         }
@@ -65,7 +69,10 @@ impl Surface {
         // SAFETY: bounded by the mapped byte count. Materialize owned pixels
         // synchronously, before sending the screencast acknowledgement.
         let rgba = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), w * h * 4) };
-        Some(ColorImage::from_rgba_premultiplied([w, h], rgba))
+        Some(Bitmap {
+            size: [w, h],
+            rgba: rgba.to_vec(),
+        })
     }
 }
 
@@ -79,7 +86,7 @@ impl Drop for Surface {
     }
 }
 
-pub fn png_frame(params: &Value) -> Option<ColorImage> {
+pub fn png_frame(params: &Value) -> Option<Bitmap> {
     let bytes = STANDARD.decode(params["data"].as_str()?).ok()?;
     let mut reader = png::Decoder::new(bytes.as_slice()).read_info().ok()?;
     if reader.info().width > LIMIT as u32 || reader.info().height > LIMIT as u32 {
@@ -92,8 +99,16 @@ pub fn png_frame(params: &Value) -> Option<ColorImage> {
         return None;
     }
     match info.color_type {
-        png::ColorType::Rgba => Some(ColorImage::from_rgba_unmultiplied(size, &buf)),
-        png::ColorType::Rgb => Some(ColorImage::from_rgb(size, &buf)),
+        png::ColorType::Rgba => Some(Bitmap { size, rgba: buf }),
+        png::ColorType::Rgb => Some(Bitmap {
+            size,
+            rgba: buf
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+        }),
         _ => None,
     }
 }

@@ -1,6 +1,7 @@
 param(
     [string]$EngineDir = "$PSScriptRoot\..\out",
-    [switch]$Smoke
+    [switch]$Smoke,
+    [string]$BloodHome = "$HOME\.blood"
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -21,7 +22,14 @@ try {
     if ($LASTEXITCODE) { throw 'Desktop tests failed' }
     $meta = cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
-    Copy-Item "$($meta.target_directory)\release\blood-desktop.exe" $target -Force
+    $bin = "$($meta.target_directory)\release"
+    & "$PSScriptRoot\build-ui.ps1" -Controller $bin -Blood "$BloodHome\bin\blood.exe"
+    Copy-Item "$bin\blood-desktop.exe" "$target\blood-egui.exe" -Force
+    Copy-Item "$bin\blood_controller.dll" $target -Force
+    Copy-Item "$root\desktop\ui\blood-ui.exe" "$target\blood-desktop.exe" -Force
+    Copy-Item "$BloodHome\LICENSE" "$target\Blood-LICENSE" -Force
+    Copy-Item "$BloodHome\THIRD-PARTY-NOTICES.md" "$target\Blood-THIRD-PARTY-NOTICES.md" -Force
+    Copy-Item "$BloodHome\UNICODE-LICENSE.txt" "$target\Blood-UNICODE-LICENSE.txt" -Force
     $notices = [Text.StringBuilder]::new()
     $texts = @{}
     foreach ($dep in $meta.packages) {
@@ -55,7 +63,12 @@ Copy-Item "$root\docs\desktop.md" $target -Force
 if ($Smoke) {
     $result = "$root\out\desktop-smoke.txt"
     if (Test-Path $result) { Remove-Item -LiteralPath $result }
-    $proc = Start-Process -FilePath "$target\blood-desktop.exe" -WorkingDirectory "$root\out" -ArgumentList '--smoke' -PassThru -Wait
+    $png = "$root\out\blood-ui-smoke.png"
+    if (Test-Path $png) { Remove-Item -LiteralPath $png }
+    $ui = Start-Process -FilePath "$target\blood-desktop.exe" -WorkingDirectory "$root\out" -ArgumentList '--smoke' -PassThru -Wait
+    if ($ui.ExitCode -ne 0 -or !(Test-Path $png)) { throw "Blood UI test failed (exit $($ui.ExitCode))" }
+    Write-Output 'PASS: Blood UI native window and page interaction'
+    $proc = Start-Process -FilePath "$target\blood-egui.exe" -WorkingDirectory "$root\out" -ArgumentList '--smoke' -PassThru -Wait
     if ($proc.ExitCode -ne 0 -or !(Test-Path $result)) { throw 'Desktop test stopped without a report' }
     $report = Get-Content $result -Raw
     Write-Output $report
@@ -63,5 +76,6 @@ if ($Smoke) {
 }
 $zip = "$root\out\blood-desktop-windows-x64.zip"
 $items = @($engine, 'blood-desktop.exe', 'revision.txt', 'SHA256SUMS-windows-x64', 'LICENSE', 'THIRD-PARTY.md', 'UNICODE-LICENSE.txt', 'Desktop-dependencies.txt', 'desktop.md')
+$items += @('blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
 Compress-Archive -LiteralPath @($items | ForEach-Object {Join-Path $target $_}) -DestinationPath $zip -Force
 Get-FileHash $zip

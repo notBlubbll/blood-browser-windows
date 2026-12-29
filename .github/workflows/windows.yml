@@ -112,6 +112,16 @@ jobs:
         with:
           name: windows-cli-candidate
           path: candidate
+      - name: Install Blood 0.0.21 for the Windows UI
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          curl.exe -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-windows-x86_64.zip -o $zip
+          if ((Get-FileHash $zip).Hash -ne '14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664') {
+            throw 'Unexpected Blood toolchain digest'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$HOME\.blood"
+          & "$HOME\.blood\bin\blood.exe" --version
       - name: Build, unit-test and package the native window
         shell: pwsh
         run: ./scripts/build-desktop.ps1 -EngineDir candidate

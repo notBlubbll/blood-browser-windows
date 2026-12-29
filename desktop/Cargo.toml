@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "blood_controller"
+crate-type = ["cdylib"]
+
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
 serde_json = "1"

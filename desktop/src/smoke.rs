@@ -48,7 +48,7 @@ impl Test {
             return;
         }
         match self.phase {
-            0 if b.texture.is_some() && b.current() == fixture() => {
+            0 if b.pixels.is_some() && b.current() == fixture() => {
                 self.mode = if b.direct { "shared RGBA" } else { "PNG" }.into();
                 self.frames = b.frames;
                 let pos = r.min + vec2(60., 30.);
@@ -92,16 +92,16 @@ impl Test {
                 b.new_tab(&home());
                 self.phase = 3;
             }
-            3 if b.tabs.len() == 2 && b.active == 1 && b.texture.is_some() => {
+            3 if b.tabs.len() == 2 && b.active == 1 && b.pixels.is_some() => {
                 self.frames = b.frames;
                 b.activate(0);
                 self.phase = 4;
             }
-            4 if b.frames > self.frames && b.active == 0 && b.texture.is_some() => {
+            4 if b.frames > self.frames && b.active == 0 && b.pixels.is_some() => {
                 b.close(0);
                 self.phase = 5;
             }
-            5 if b.tabs.len() == 1 && b.texture.is_some() && b.current() == "blood://newtab" => {
+            5 if b.tabs.len() == 1 && b.pixels.is_some() && b.current() == "blood://newtab" => {
                 b.go(&data_url(
                     "<title>History check</title><body>Second document",
                 ));
@@ -111,7 +111,7 @@ impl Test {
                 b.history_move(-1);
                 self.phase = 9;
             }
-            9 if b.current() == "blood://newtab" && b.texture.is_some() => {
+            9 if b.current() == "blood://newtab" && b.pixels.is_some() => {
                 self.frames = b.frames;
                 b.history_move(1);
                 self.phase = 10;

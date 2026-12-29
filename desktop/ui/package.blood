@@ -1,0 +1,10 @@
+Package {
+    name: "blood_desktop"
+    version: "0.1.0"
+    entry: "blood_desktop.main"
+    ffi: Ffi {
+        symbols: ["shell_*"]
+        windows: Link { lib_dirs: ["lib"], libs: ["blood_controller"] }
+    }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+}

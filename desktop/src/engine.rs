@@ -1,4 +1,3 @@
-use eframe::egui;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -36,13 +35,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn launch(ctx: egui::Context) -> Self {
+    pub fn launch(wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let (out, events) = mpsc::channel();
         let worker = thread::spawn(move || {
             let post = |event| {
                 if out.send(event).is_ok() {
-                    ctx.request_repaint();
+                    wake();
                 }
             };
             if let Err(e) = run(rx, &post) {
@@ -115,9 +114,15 @@ fn run(rx: Receiver<Value>, post: &impl Fn(Value)) -> Result<(), Box<dyn std::er
     if !exe.is_file() {
         return Err(format!("Missing {}", exe.display()).into());
     }
+    let mut command = Command::new(exe);
+    command.args(["serve", "--cdp", "--port", "0", "--no-first-page"]);
+    // Keep authenticated CDP's private network block unless explicitly
+    // running trusted local development pages.
+    if env::var("BLOOD_DESKTOP_ALLOW_PRIVATE").as_deref() == Ok("1") {
+        command.arg("--allow-private-networks");
+    }
     let mut child = Guard(
-        Command::new(exe)
-            .args(["serve", "--cdp", "--port", "0", "--no-first-page"])
+        command
             .env("BLOOD_BROWSER_TOKEN", &token)
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .stdin(Stdio::null())
