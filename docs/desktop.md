@@ -12,7 +12,7 @@ The tab strip, toolbar and new tab page use the palette from Attacktive's [Spicy
 
 Right-click a tab to duplicate or close it, the address field to copy, paste or select all, or the page for navigation and selection actions. On a web link you can also copy its address or open it in a background tab. Middle-click a link to open a background tab, or a tab to close it. Pages receive `contextmenu` and `auxclick` and can cancel the corresponding default action.
 
-Drag the empty space beside the tabs to move the window. Double-click it to maximize or restore. F11 toggles fullscreen.
+Drag the empty space beside the tabs to move the window. Double-click it to maximize or restore. F11 toggles fullscreen. Drag any edge or corner to resize. Press Escape during a drag to restore the previous bounds. The minimum client area is 500 × 320 device-independent pixels.
 
 | Shortcut | Action |
 | --- | --- |
@@ -52,7 +52,7 @@ The script checks the engine checksum, builds the controller and both shells, ru
 
 With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to test Win32 input. It starts an ephemeral loopback fixture, uses a temporary bookmarks file, enables private networks only for the test process and sends mouse and keyboard messages directly to that process's window. It checks a page click, the address field, Back, Forward and the bookmarks bar, then closes the test window.
 
-`python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands and fullscreen. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size.
+`python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands, fullscreen, minimum size and Escape. `python tests/windows-resize.py` checks that the page viewport tracks corner drags before mouse release. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size.
 
 The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Material Symbols licenses in `Desktop-dependencies.txt`. To reproduce the masks, install `skia-python==144.1` and `numpy`, then run `python scripts/chromium-icons.py --check` from the repository root. Omit `--check` to regenerate. The script uses the checked-in source assets and needs no network. At a custom display scale the window uses the nearest available mask.
 
@@ -61,6 +61,10 @@ The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Ma
 [Blood 0.0.21 `pkg/ui`](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui) includes an experimental [Win32, Direct3D 12 and DirectWrite backend](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui/win). A native window opened on Windows 10 with a GTX 1080. The separate `tests/blood-ui` probe passed two opaque 640×400 Blood Browser captures through the same `Window.upload_external` slot, drew them with `View.image` offscreen and verified BGRA samples after each upload.
 
 The [D3D12 upload implementation](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/ui/win/d3d12_win.c#L837-L910) allocates a fresh texture and waits for GPU idle before and after each copy. The shell skips page uploads until a new frame arrives. `desktop/ui/buttons.c` subclasses the existing window to supply right and middle button events and Windows title bar hit testing. The pinned UI package stays unchanged.
+
+The tab layout reads the viewport width, so `pkg/ui` cannot replay it during the native Windows sizing loop. The shell captures mouse drags on resize borders and applies the latest position once per UI turn. Windows still handles title bar movement and keyboard sizing.
+
+The controller sends one viewport change at a time. When the engine replies, it skips intermediate mouse positions and sends the latest size. While waiting, Blood clips the last page frame at its original scale and fills exposed space with the color of its top-left pixel.
 
 To reproduce the offscreen check, prepare `work/source` and build the desktop bundle first. With Blood 0.0.21, Clang, LLD and Node.js installed, use an x64 Visual Studio Developer PowerShell from the repository root:
 

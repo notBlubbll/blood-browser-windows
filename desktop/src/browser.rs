@@ -85,6 +85,7 @@ pub struct Browser {
     pub address: String,
     pub editing: bool,
     pub size: [usize; 2],
+    resize_in_flight: Option<(u64, [usize; 2])>,
     pub pixels: Option<surface::Bitmap>,
     pub clipboard: Option<String>,
     pub context_link: Option<String>,
@@ -119,6 +120,7 @@ impl Browser {
             address: String::new(),
             editing: false,
             size: [1080, 640],
+            resize_in_flight: None,
             pixels: None,
             clipboard: None,
             context_link: None,
@@ -260,11 +262,21 @@ impl Browser {
     pub fn resize(&mut self, size: [usize; 2]) {
         if self.size != size {
             self.size = size;
-            self.apply_size();
+            // A busy renderer may still be laying out the previous viewport.
+            // Keep only the newest target so frame ACKs don't queue behind
+            // the entire mouse trail.
+            if self.resize_in_flight.is_none() {
+                self.apply_size();
+            }
         }
     }
     fn apply_size(&mut self) {
-        self.command("Emulation.setDeviceMetricsOverride",json!({"width":self.size[0],"height":self.size[1],"deviceScaleFactor":1,"mobile":false}));
+        let [width, height] = self.size;
+        let id = self.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":false}),
+        );
+        self.resize_in_flight = (id != 0).then_some((id, self.size));
     }
     pub fn activate(&mut self, i: usize) {
         if i >= self.tabs.len() {
@@ -275,6 +287,8 @@ impl Browser {
             self.command("Page.stopScreencast", json!({}));
         }
         self.active = i;
+        // A late reply from the previous activation must not drive this tab.
+        self.resize_in_flight = None;
         self.editing = false;
         self.address = self.current();
         self.pixels = None;
@@ -339,6 +353,14 @@ impl Browser {
             .position(|t| !sid.is_empty() && t.sid == sid);
         let method = v["method"].as_str().unwrap_or("");
         if let Some(id) = v["id"].as_u64() {
+            if let Some((request, sent)) = self.resize_in_flight {
+                if request == id {
+                    self.resize_in_flight = None;
+                    if sent != self.size {
+                        self.apply_size();
+                    }
+                }
+            }
             let reply = &v["result"];
             let pending = self.pending.remove(&id);
             if let Some(msg) = v["error"]["message"]

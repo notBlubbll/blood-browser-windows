@@ -3,6 +3,7 @@ namespace blood_desktop
 
 extern service Controller {
     fn attach() -> u64 = "shell_buttons_attach";
+    fn apply_resize() -> u64 = "shell_apply_resize";
     fn button() -> u64 = "shell_button_next";
     fn frame_state(start: u64) -> u64 = "shell_frame_state";
     fn icon(name: [u8], dpi: u64, color: u32, mut dst: [u8]) -> u64 = "shell_icon";
@@ -69,6 +70,8 @@ struct State {
     frame: u64 = 0
     caption_flags: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
+    bitmap: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    background: u32 = 0xffffff
     queue: Vec<Action> = []
 }
 
@@ -338,7 +341,12 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 if s.image.is_none() {
                     v.rect("empty", ui.Box.fixed(size.w, size.h))
                 } else {
-                    v.image("page", size, s.image)
+                    // A CDP frame may lag the window by several mouse moves.
+                    // Keep text at its original scale and clip at the new edge.
+                    let viewport = v.style(ui.Style { clip_children: true, bg: .Some(rgb(s.background)) })
+                    v.stack("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: viewport }) { mut v =>
+                        v.image("pixels", s.bitmap, s.image)
+                    }
                     v.on_input(page_input)
                 }
                 if s.panel > 0 {
@@ -506,9 +514,13 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     if s.frame == frame { return true }
     if w > 4096 || h > 4096 { return false }
     let n = w * h * 4
-    if pixels.len() < n { pixels = std.buf.filled<u8>(n, 0u8) }
+    // Grow in chunks instead of allocating a larger staging buffer every move.
+    if pixels.len() < n { pixels = std.buf.filled<u8>(((n + 1048575) / 1048576) * 1048576, 0u8) }
     let data = std.buf.slice_u8_mut(mut pixels, 0, n)
     if Controller.read(5, 0, mut data) != n { return false }
+    // Extend the page background into newly exposed space until the next frame.
+    s.background = (data[0].to_u32() << 16) | (data[1].to_u32() << 8) | data[2].to_u32()
+    s.bitmap = ui.Size { w: w.to_f32(), h: h.to_f32() }
     let slot = ui.ExternalSlot { raw: 1u32 }
     if !window.upload_external(slot, data, w, h, ui.PixelOrder.Rgba8) { return false }
     s.image = ui.ImageId.external(slot)
@@ -585,7 +597,7 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     defer { window.close() }
     if Controller.attach() == 0 { return 6u8 }
     let _ = window.set_visible(true)
-    let _ = window.set_min_size(720.0, 360.0)
+    let _ = window.set_min_size(500.0, 320.0)
     let test_mode = Controller.start() != 0
     defer { Controller.stop() }
     let scene = ui.Scene.open<Msg>(1024u64, 1120.0, 760.0)
@@ -596,6 +608,7 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     let text = ui.OutlineText { advance: 8.5 }
     let phase: u64 = 0
     let before: u64 = 0
+    let resized = false
     let start = std.perf.now_ns()
     scene.input_with(mut s, .Tick { now_ns: start }, draw, on)
     loop {
@@ -676,7 +689,14 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
             }
         }
         let batch = std.buf.slice_mut(mut events, 0, 64)
-        if !window.poll_inputs_with(12, mut batch, mut scene, mut s, text, draw, on) { break }
+        let wait: u64 = if resized { 0 } else { 12 }
+        if !window.poll_inputs_with(wait, mut batch, mut scene, mut s, text, draw, on) { break }
+        // SetWindowPos synchronously queues pkg/ui's DPI-normalized Resize.
+        // Route it before sizing the page and presenting the next frame.
+        resized = Controller.apply_resize() != 0
+        if resized {
+            if !window.poll_inputs_with(0, mut batch, mut scene, mut s, text, draw, on) { break }
+        }
     }
     if test_mode { 5u8 } else { 0u8 }
 }
@@ -714,6 +734,32 @@ test "Windows frame geometry at standard tab widths" {
     assert back.x == 6.0 && back.y == 46.0 && back.h == 34.0 && back.w == 34.0
     let address = scene.rect_of(nav.child("omnibox")) ?? empty
     assert address.x == 157.0 && address.y == 46.0 && address.h == 34.0
+}
+
+test "resize keeps the page, toolbar, tabs and window controls inside the client" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(512, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["First", "Second", "Third"], active: 2, url: "https://example.com/", saved: ["https://example.com/"], panel: BOOKMARKS, image: ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }), bitmap: ui.Size { w: 840.0, h: 640.0 } }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let root = ui.key("root")
+    for width in [500.0f32, 1280.0, 720.0, 1120.0] {
+        let height = width / 2.0 + 70.0
+        scene.input_with(mut s, .Resize { width, height }, draw, on)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let caption = scene.rect_of(root.child("frame").child("controls").child("caption3")) ?? empty
+        let add = scene.rect_of(tabs_id().child("add")) ?? empty
+        let menu = scene.rect_of(root.child("nav").child("menu")) ?? empty
+        let page = scene.rect_of(root.child("body").child("content").child("page")) ?? empty
+        let bitmap = scene.rect_of(root.child("body").child("content").child("page").child("pixels")) ?? empty
+        assert bitmap.w == 840.0 && bitmap.h == 640.0
+        assert caption.x + caption.w == width
+        assert add.w == 28.0 && add.x + add.w <= width - 137.0
+        assert menu.x + menu.w == width - 6.0
+        assert page.x == 0.0 && page.w == width - SIDE
+        assert page.y == HEADER + BOOKMARK_BAR && page.y + page.h == height
+    }
 }
 
 test "middle tab close and right tab menu target the pressed tab" {

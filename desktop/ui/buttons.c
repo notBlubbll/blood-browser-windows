@@ -13,6 +13,51 @@ static HWND frame;
 static int drag_start, hover, pressed;
 static BOOL win11;
 
+// DefWindowProc's modal sizing loop keeps the application inside DispatchMessage.
+// pkg/ui cannot replay a viewport-dependent draw there, and CDP cannot run.
+// Capture border drags instead. Keep only the latest screen point per UI turn
+// so a burst of mouse moves costs one D3D12 swap-chain resize.
+static struct {
+    int edge;
+    POINT start, point;
+    RECT original;
+    BOOL pending;
+} sizing;
+
+static BOOL place(HWND w, RECT r) {
+    RECT current;
+    if (!GetWindowRect(w, &current) || EqualRect(&current, &r)) return FALSE;
+    return SetWindowPos(w, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+}
+
+static void end_resize(HWND w) {
+    sizing.edge = 0;
+    sizing.pending = FALSE;
+    if (GetCapture() == w) ReleaseCapture();
+}
+
+uint64_t shell_apply_resize(void) {
+    if (!frame || !sizing.pending) return 0;
+    sizing.pending = FALSE;
+    const int edge = sizing.edge;
+    if (!edge || IsZoomed(frame) || IsIconic(frame)) return 0;
+    MINMAXINFO limits = {0};
+    SendMessageW(frame, WM_GETMINMAXINFO, 0, (LPARAM)&limits);
+    const LONG dx = sizing.point.x - sizing.start.x;
+    const LONG dy = sizing.point.y - sizing.start.y;
+    RECT r = sizing.original;
+    if (edge == HTLEFT || edge == HTTOPLEFT || edge == HTBOTTOMLEFT)
+        r.left = min(r.left + dx, r.right - limits.ptMinTrackSize.x);
+    if (edge == HTRIGHT || edge == HTTOPRIGHT || edge == HTBOTTOMRIGHT)
+        r.right = max(r.right + dx, r.left + limits.ptMinTrackSize.x);
+    if (edge == HTTOP || edge == HTTOPLEFT || edge == HTTOPRIGHT)
+        r.top = min(r.top + dy, r.bottom - limits.ptMinTrackSize.y);
+    if (edge == HTBOTTOM || edge == HTBOTTOMLEFT || edge == HTBOTTOMRIGHT)
+        r.bottom = max(r.bottom + dy, r.top + limits.ptMinTrackSize.y);
+    return place(frame, r);
+}
+
 // Chromium window_frame_util.h / windows_caption_button.cc. The latter two
 // buttons include one DIP of leading spacing in their hit bounds.
 static int frame_hit(HWND w, LPARAM lp) {
@@ -52,6 +97,24 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                 UINT_PTR id, DWORD_PTR data) {
     (void)data;
     switch (msg) {
+    case WM_NCACTIVATE:
+        // Keep the system caption from being painted over our tab strip.
+        return DefSubclassProc(w, msg, wp, -1);
+    case WM_NCPAINT:
+        return 0;
+    case WM_GETMINMAXINFO: {
+        LRESULT result = DefSubclassProc(w, msg, wp, lp);
+        // pkg/ui budgets a standard title bar; ours lives in the client area.
+        if (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION) {
+            MINMAXINFO *limits = (MINMAXINFO *)lp;
+            const UINT dpi = GetDpiForWindow(w);
+            const int top = GetSystemMetricsForDpi(SM_CYCAPTION, dpi) +
+                            GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            if (limits->ptMinTrackSize.y > top) limits->ptMinTrackSize.y -= top;
+        }
+        return result;
+    }
     case WM_NCCALCSIZE:
         if (wp && (GetWindowLongPtrW(w, GWL_STYLE) & WS_CAPTION)) {
             RECT *r = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
@@ -76,6 +139,18 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
     }
     case WM_NCMOUSELEAVE: hover = 0; break;
     case WM_NCLBUTTONDOWN:
+        if (wp >= HTLEFT && wp <= HTBOTTOMRIGHT && !IsZoomed(w) &&
+            (GetWindowLongPtrW(w, GWL_STYLE) & WS_THICKFRAME) &&
+            GetWindowRect(w, &sizing.original)) {
+            SetCapture(w);
+            if (GetCapture() != w) break;
+            hover = pressed = 0;
+            sizing.edge = (int)wp;
+            sizing.start = (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            sizing.pending = FALSE;
+            return 0;
+        }
+        // fall through
     case WM_NCLBUTTONDBLCLK:
         if (caption_id(wp)) {
             pressed = hover = caption_id(wp);
@@ -85,6 +160,21 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         break;
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
+        if (sizing.edge) {
+            // Moving the window can also generate a hover at the cursor.
+            // Only a held drag or its final release supplies a new position.
+            if (msg == WM_MOUSEMOVE && !(wp & MK_LBUTTON)) return 0;
+            POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (ClientToScreen(w, &p)) {
+                sizing.point = p;
+                sizing.pending = TRUE;
+            }
+            if (msg == WM_LBUTTONUP) {
+                shell_apply_resize();
+                end_resize(w);
+            }
+            return 0;
+        }
         if (pressed) {
             POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ClientToScreen(w, &p);
@@ -103,6 +193,7 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         break;
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+        if (sizing.edge) return 0;
         const unsigned bit = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 2 : 4;
         const BOOL down = msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
         if (count == CAPACITY) {
@@ -129,7 +220,17 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
             ((uint64_t)(uint16_t)(y + 32768) << 32);
         return 0;
     }
+    case WM_KEYDOWN:
+        if (sizing.edge) {
+            if (wp == VK_ESCAPE) {
+                end_resize(w);
+                place(w, sizing.original);
+            }
+            return 0;
+        }
+        break;
     case WM_CANCELMODE: case WM_CAPTURECHANGED: case WM_KILLFOCUS:
+        if (sizing.edge) end_resize(w);
         pressed = 0;
         if (held) cancel();
         break;

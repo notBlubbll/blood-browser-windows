@@ -62,6 +62,26 @@ def check(hwnd):
         if actual != expected:
             raise RuntimeError(f"Hit at {x},{y}: {actual}, expected {expected}")
     original = gui.GetClientRect(hwnd)
+    outer = gui.GetWindowRect(hwnd)
+    # Drag each edge past the minimum; Escape should put the exact pre-drag
+    # rectangle back. Send messages only to this fixture's window.
+    width, height = original[2:]
+    minimum = (round(500 * scale), round(320 * scale))
+    for edge, start, end, size in [
+        (wc.HTLEFT, (-2, height // 2), (width, height // 2), (minimum[0], height)),
+        (wc.HTRIGHT, (width + 2, height // 2), (0, height // 2), (minimum[0], height)),
+        (wc.HTTOP, (width // 2, 1), (width // 2, height), (width, minimum[1])),
+        (wc.HTBOTTOM, (width // 2, height + 2), (width // 2, 0), (width, minimum[1])),
+    ]:
+        screen = win32api.MAKELONG(*gui.ClientToScreen(hwnd, start))
+        if gui.SendMessage(hwnd, wc.WM_NCHITTEST, 0, screen) != edge:
+            raise RuntimeError(f"Missing resize edge {edge}")
+        gui.PostMessage(hwnd, wc.WM_NCLBUTTONDOWN, edge, screen)
+        gui.PostMessage(hwnd, wc.WM_MOUSEMOVE, wc.MK_LBUTTON, win32api.MAKELONG(*end))
+        until(lambda: gui.GetClientRect(hwnd)[2:] == size, f"minimum {size} at edge {edge}")
+        gui.PostMessage(hwnd, wc.WM_KEYDOWN, wc.VK_ESCAPE, 1)
+        gui.PostMessage(hwnd, wc.WM_KEYUP, wc.VK_ESCAPE, 0xC0000001)
+        until(lambda: gui.GetWindowRect(hwnd) == outer, "Escape restores original bounds")
     for state in (wc.SW_SHOWMAXIMIZED, wc.SW_SHOWNORMAL):
         screen = gui.ClientToScreen(hwnd, point(-190, 15))
         gui.PostMessage(hwnd, wc.WM_NCLBUTTONDBLCLK, wc.HTCAPTION, win32api.MAKELONG(*screen))
@@ -94,4 +114,4 @@ if __name__ == "__main__":
             finally:
                 if process.poll() is None:
                     process.kill()
-    print("PASS: caption hit tests, resize edge, maximize, minimize, restore and close")
+    print("PASS: caption, four resize edges, minimum size, Escape, F11, maximize, minimize, restore and close")
