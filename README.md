@@ -6,6 +6,8 @@ The [Windows engine build and tests](https://github.com/notBlubbll/blood-browser
 
 ## Blood Desktop
 
+![Blood Desktop on Windows showing the Spicy Red tab strip, toolbar and new tab page](docs/blood-desktop.png)
+
 Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml). Extract the archive and the ZIP inside it, then open `blood-desktop.exe`. Keep the files together.
 
 [Blood UI](desktop/ui/main.blood) draws the Windows frame using [Chromium 159 measurements](docs/chromium-frame.md), [Chromium icons](desktop/chromium/icons/sources.json) and the [Spicy Red](https://github.com/Attacktive/Spicy-Red-Theme) palette. Tabs share the title bar with the window controls. Right-click a page, link, tab or the address bar for actions. Middle-click a link to open a background tab or a tab to close it.
