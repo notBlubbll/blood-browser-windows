@@ -214,15 +214,22 @@ def overlay(hwnd, reports):
     assert visible(), "Wheel failed to reveal the minimal thumb"
     assert np.max(np.abs(helpers["capture"](hwnd)[h//2, x].astype(np.int16)
                          - [16, 128, 94])) <= 2, "Minimal overlay showed a track"
-    move(x)
-    time.sleep(1)
-    assert visible(), "Overlay faded under pointer"
-    assert np.max(np.abs(helpers["capture"](hwnd)[h//2, x].astype(np.int16)
-                         - 252)) <= 2, "Hover failed to expand the track"
+    # Windows sends a real WM_MOUSELEAVE immediately after a synthetic move
+    # when another window covers the fixture. Use thumb capture to hold the
+    # expanded state without moving the user's cursor. Hover is unit-tested.
+    point = win32api.MAKELONG(x, y)
+    gui.PostMessage(hwnd, wc.WM_LBUTTONDOWN, wc.MK_LBUTTON, point)
+    try:
+        time.sleep(1)
+        assert visible(), "Overlay faded during thumb capture"
+        assert np.max(np.abs(helpers["capture"](hwnd)[h//2, x].astype(np.int16)
+                             - 252)) <= 2, "Capture failed to expand the track"
+    finally:
+        gui.PostMessage(hwnd, wc.WM_LBUTTONUP, 0, point)
     move(w // 2)
     time.sleep(1.1)
     assert not visible(), "Overlay failed to fade after leaving"
-    print("PASS: overlay sizing, idle fade, click-through, wheel reveal, hover and leave")
+    print("PASS: overlay sizing, idle fade, click-through, wheel reveal, capture and leave")
 
 
 if __name__ == "__main__":

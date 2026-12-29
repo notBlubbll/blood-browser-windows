@@ -598,9 +598,8 @@ impl Scrollbars {
         (1. - elapsed.as_secs_f32() / FADE.as_secs_f32()).max(0.)
     }
 
-    fn hit(&self) -> Option<(Id, Part)> {
+    fn hit(&self, now: Instant) -> Option<(Id, Part)> {
         let xy = self.pointer?;
-        let now = Instant::now();
         self.bars
             .iter()
             .rev()
@@ -660,14 +659,14 @@ impl Scrollbars {
     }
 
     pub fn pointer(&mut self, op: u64, xy: [f32; 2], shift: bool) -> bool {
-        let previous = self.hit();
+        let now = Instant::now();
+        let previous = self.hit(now);
         self.pointer = (!matches!(op, 31 | 32)).then_some(xy);
-        let hit = self.hit();
+        let hit = self.hit(now);
         self.redraw |= previous != hit;
         if self.overlay && op == 22 {
             // Mouse movement can defer a pending fade on a visible scrollport.
             // A hidden overlay never intercepts input or wakes on proximity.
-            let now = Instant::now();
             for b in &self.bars {
                 let cross = xy[(!b.id.vertical) as usize];
                 if (0. ..b.length + b.corner).contains(&b.along(xy))
@@ -745,31 +744,9 @@ impl Scrollbars {
             self.update(data);
         }
         let now = Instant::now();
-        let hot = self.hit();
+        let hot = self.hit(now);
         if self.overlay {
-            if let Some(id) = self.press.map(|p| p.id).or(hot.map(|p| p.0)) {
-                self.flashes.insert(id.node, now);
-            }
-            self.flashes.retain(|_, last| {
-                let elapsed = now.saturating_duration_since(*last);
-                self.redraw |= elapsed >= FADE_DELAY;
-                elapsed < FADE_DELAY + FADE
-            });
-            for b in &mut self.bars {
-                if !self.flashes.contains_key(&b.id.node) {
-                    b.expansion = Expansion::default();
-                    continue;
-                }
-                let captured = self
-                    .press
-                    .is_some_and(|p| p.id == b.id && p.part == Part::Thumb);
-                let hovered = hot.is_some_and(|h| h.0 == b.id);
-                // Leaving the window with an expanded thumb goes directly
-                // to the fade, without first shrinking the thumb.
-                if self.pointer.is_some() || captured || b.expansion.since.is_some() {
-                    self.redraw |= b.expansion.advance(now, hovered, captured);
-                }
-            }
+            self.animate(now, hot);
         }
         if let Some(press) = &mut self.press {
             if press.part != Part::Thumb && now >= press.repeat {
@@ -801,6 +778,32 @@ impl Scrollbars {
             b.paint(&mut self.marks, hovered, down, self.overlay, alpha, system);
         }
         true
+    }
+
+    fn animate(&mut self, now: Instant, hot: Option<(Id, Part)>) {
+        if let Some(id) = self.press.map(|p| p.id).or(hot.map(|p| p.0)) {
+            self.flashes.insert(id.node, now);
+        }
+        self.flashes.retain(|_, last| {
+            let elapsed = now.saturating_duration_since(*last);
+            self.redraw |= elapsed >= FADE_DELAY;
+            elapsed < FADE_DELAY + FADE
+        });
+        for b in &mut self.bars {
+            if !self.flashes.contains_key(&b.id.node) {
+                b.expansion = Expansion::default();
+                continue;
+            }
+            let captured = self
+                .press
+                .is_some_and(|p| p.id == b.id && p.part == Part::Thumb);
+            let hovered = hot.is_some_and(|h| h.0 == b.id);
+            // Leaving the window with an expanded thumb goes directly
+            // to the fade, without first shrinking the thumb.
+            if self.pointer.is_some() || captured || b.expansion.since.is_some() {
+                self.redraw |= b.expansion.advance(now, hovered, captured);
+            }
+        }
     }
 }
 
@@ -927,6 +930,32 @@ mod tests {
         assert_eq!(marks[1].color, system.background);
         assert_eq!(marks[1].rect, [786., 1., 13., 583.]);
         assert_eq!(marks.last().unwrap().color, system.highlight);
+    }
+
+    #[test]
+    fn hover_expands_only_one_axis_and_defers_fade() {
+        let mut s = Scrollbars::new(true);
+        s.update(fixture());
+        let mut data = fixture();
+        data["bars"][0]["metrics"][9] = json!(40);
+        s.update(data);
+        assert!(s.pointer(22, [795., 60.], false));
+        let start = Instant::now();
+        for i in 0..=10 {
+            let now = start + THINNING * i;
+            s.animate(now, s.hit(now));
+        }
+        assert_eq!(s.bars[0].expansion.amount, 1.);
+        assert_eq!(s.bars[1].expansion.amount, 0.);
+        let leave = start + THINNING * 10;
+        assert_eq!(s.alpha(0, leave), 1.);
+        assert!(!s.pointer(31, [0., 0.], false));
+        s.animate(leave, s.hit(leave));
+        assert_eq!(s.bars[0].expansion.amount, 1.);
+        let end = leave + FADE_DELAY + FADE;
+        s.animate(end, s.hit(end));
+        assert!(s.flashes.is_empty());
+        assert_eq!(s.bars[0].expansion.amount, 0.);
     }
 
     #[test]

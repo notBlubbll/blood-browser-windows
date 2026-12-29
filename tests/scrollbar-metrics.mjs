@@ -55,9 +55,21 @@ try {
   const drag = (loader,offset) => cdp.send('Blood.scrollTo', {loader,node:0,vertical:true,offset});
   await drag('obsolete', 400);
   assert.equal(await page.evaluate(() => scrollY), 0);
+  // Let the last script task settle. A CDP evaluation after the drag would
+  // itself wake the page and mask a missing frame request on an idle page.
+  await page.evaluate(() => addEventListener('scroll', () => {
+    console.log('scroll-offset:' + scrollY);
+  }, {once: true}));
+  await new Promise(resolve => setTimeout(resolve, 350));
+  const reported = new Promise((ok, fail) => {
+    const alarm = setTimeout(() => fail(Error('No scroll event on idle page')), 5000);
+    page.once('console', message => { clearTimeout(alarm); ok(message); });
+  });
   const scrolled = nextBars();
   await drag(loader, 400);
-  assert.equal((await scrolled).bars[0].metrics[9], 400);
+  const [geometry, message] = await Promise.all([scrolled, reported]);
+  assert.equal(geometry.bars[0].metrics[9], 400);
+  assert.equal(message.text(), 'scroll-offset:400');
   assert.equal(await page.evaluate(() => scrollY), 400);
   const styled = nextBars();
   await page.evaluate(() => {
@@ -110,7 +122,19 @@ try {
   await page.evaluate(() => addEventListener('keydown', e => e.preventDefault()));
   await page.keyboard.press('End');
   assert.equal(await page.evaluate(() => scrollY), 0);
-  console.log('PASS: headless, desktop, geometry events, loader guard, colors, nested gutters, CSS visibility, overlay, keyboard and cancellation');
+  await set(classic);
+  for (const [css, width, height] of [
+    ['::-webkit-scrollbar{display:none}', 640, 400],
+    ['::-webkit-scrollbar{width:7px}', 633, 400],
+    ['html{overflow:scroll}body{height:5px}', 622, 382],
+    ['html{overflow:clip}', 640, 400],
+    ['html{overflow-x:auto}body{width:780px;height:5px}', 640, 382],
+  ]) {
+    await page.goto('data:text/html,' + encodeURIComponent(
+      `<!doctype html><style>body{margin:0;height:3000px}${css}</style>`));
+    assert.deepEqual(await size(), [640,400,width,height], css);
+  }
+  console.log('PASS: headless, desktop, idle scroll event, geometry, loader guard, colors, nested gutters, CSS visibility, overlay, keyboard and cancellation');
 } finally {
   clearTimeout(timer);
   browser?.disconnect();
