@@ -1,0 +1,273 @@
+diff --git a/packaging/windows/cdp_socket.c b/packaging/windows/cdp_socket.c
+index 80f847f..a06f4d3 100644
+--- a/packaging/windows/cdp_socket.c
++++ b/packaging/windows/cdp_socket.c
+@@ -23,9 +23,17 @@
+ 
+ // Only write to the desktop host's private namespace in this logon session.
+ // The mapping is owned by the host. A failed transfer falls back to CDP PNG.
+-int __cdecl bb_frame(const unsigned char *key, uint64_t len,
+-                     const unsigned char *pixels, uint64_t size, int compare) {
+-    if (len != 32 || !size || size > 4096ull * 4096 * 4) return 0;
++// Result: first changed row in the high word, row count in the low word.
++// Zero means the mapping failed; UINT64_MAX means identical pixels.
++uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
++                          const unsigned char *pixels, uint64_t size,
++                          unsigned w, unsigned h, int compare, int shift) {
++    if (len != 32 || !w || !h || w > 4096 || h > 4096 ||
++        shift <= -(int)h || shift >= (int)h) return 0;
++    const size_t stride = w * 4u;
++    const size_t total = stride * h;
++    const unsigned rows = shift < 0 ? (unsigned)-shift : (unsigned)shift;
++    if (size != (rows ? rows * stride : total)) return 0;
+     char name[64] = "Local\\BloodFrame-";
+     for (unsigned i = 0; i < 32; ++i) {
+         unsigned char c = key[i];
+@@ -34,12 +42,29 @@ int __cdecl bb_frame(const unsigned char *key, uint64_t len,
+     memcpy(name + strlen(name), key, 32);
+     HANDLE mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+     if (!mapping) return 0;
+-    void *view = MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)size);
+-    int result = 0;
++    unsigned char *view = MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, total);
++    uint64_t result = 0;
+     if (view) {
+-        // Only compare against an acknowledged frame of identical dimensions.
+-        result = compare && !memcmp(view, pixels, (size_t)size) ? 2 : 1;
+-        if (result == 1) memcpy(view, pixels, (size_t)size);
++        unsigned first = 0, end = h;
++        if (rows) {
++            // The mapping always holds a complete recovery frame. Only
++            // the exposed strip crossed the paint/transport boundary.
++            if (shift > 0) {
++                memmove(view, view + size, total - size);
++                first = h - rows;
++            } else {
++                memmove(view + size, view, total - size);
++                end = rows;
++            }
++            memcpy(view + first * stride, pixels, size);
++        } else {
++            if (compare) {
++                while (first < end && !memcmp(view + first * stride, pixels + first * stride, stride)) ++first;
++                while (end > first && !memcmp(view + (end-1) * stride, pixels + (end-1) * stride, stride)) --end;
++            }
++            if (end > first) memcpy(view + first * stride, pixels + first * stride, (end-first) * stride);
++        }
++        result = end > first ? ((uint64_t)first << 32) | (end - first) : UINT64_MAX;
+         UnmapViewOfFile(view);
+     }
+     CloseHandle(mapping);
+diff --git a/pkg/app/cdp_cycle.blood b/pkg/app/cdp_cycle.blood
+index 54f3429..3742496 100644
+--- a/pkg/app/cdp_cycle.blood
++++ b/pkg/app/cdp_cycle.blood
+@@ -4,8 +4,8 @@
+ namespace app
+ 
+ priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
+-    fn frame(key: [u8], pixels: [u8], compare: i32) -> i32 {
+-        if std.os.target() is .Windows { return Sys.win_frame(key, pixels, compare) }
++    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64 {
++        if std.os.target() is .Windows { return Sys.win_frame(key, pixels, w, h, compare, shift) }
+         0
+     }
+     fn send(bytes: [u8]) -> bool { write_full(bytes) }
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index af3a62b..9f3eaa5 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -296,7 +296,7 @@ priv fn wire_writer(out: std.sync.Channel<Vec<u8>>) needs { Sys } {
+ /// The controller may send complete replies on the existing private wire.
+ /// No general syscall or file descriptor authority enters the page loop.
+ priv service Replies {
+-    fn frame(key: [u8], pixels: [u8], compare: i32) -> i32;
++    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64;
+     fn send(bytes: [u8]) -> bool;
+     /// Take the commands that have come.
+     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 3dbc6bd..31e0ac3 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -5,6 +5,15 @@ priv struct Cast {
+     surface: str = ""
+     last_w: u32 = 0
+     last_h: u32 = 0
++    incremental: bool = false
++    snap_scroll: bool = false
++    scene: u64 = 0
++    style_pass: u64 = 0
++    fonts: u64 = 0
++    loader: str = ""
++    scale: f32 = 0.0
++    origin_x: f32 = 0.0
++    origin_y: f32 = 0.0
+     session: u32
+     jpeg: bool
+     quality: u32
+@@ -39,6 +48,8 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
+             let surface = if std.os.target() is .Windows && format == "png" { j_str(v, "bloodSurface") } else { "" }
+             c.casts.push(Cast {
+                 surface: move surface
++                incremental: j_bool(v, "bloodIncremental", false)
++                snap_scroll: j_bool(v, "bloodSnapScroll", false)
+                 session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+                 width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
+                 every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
+@@ -95,6 +106,15 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, R
+     now + gap
+ }
+ 
++priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32) {
++    c.casts[i].sent += 1
++    c.casts[i].waiting += 1
++    let x: view Cast = c.casts[i]
++    let session = x.session
++    let payload = "{\"bloodSurface\":${q(x.surface)},\"width\":${x.last_w},\"height\":${x.last_h},\"sessionId\":${x.sent},\"firstRow\":${rows >> 32},\"rowCount\":${rows & 0xffffffff},\"scrollRows\":$shift}"
++    c.emit_to(session, "Blood.frame", payload)
++}
++
+ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks, Replies } {
+     // A turn may have changed the DOM without reading geometry. The
+     // renderer consumes an existing layout; don't paint the last one and
+@@ -106,14 +126,51 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     let fit = zoom.to_f64()
+     if c.casts[i].width > 0.0 { fit = std.f64.min(fit, c.casts[i].width / (size.w * was).to_f64()) }
+     if c.casts[i].height > 0.0 { fit = std.f64.min(fit, c.casts[i].height / (size.h * was).to_f64()) }
+-    p.host.o.scale = was * fit.to_f32()
+-    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
++    let scale = was * fit.to_f32()
++    p.host.o.scale = scale
++    let direct = c.casts[i].surface.len() == 32
++    // Snap only the displayed origin. CSS geometry and wheel deltas are untouched.
++    let y = p.host.view.scroll.y * scale
++    if direct && c.casts[i].snap_scroll { y = y.round() }
++    let clip = base.Rect { x: p.host.view.scroll.x, y: if direct && c.casts[i].snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
++    let (width, height) = shot_size(clip, scale)
++    if direct && c.casts[i].incremental && c.casts[i].every == 1 && scale >= 1.0 && scale <= 4.0 &&
++       y >= 0.0 && y < 1048576.0 && width <= 4096 && height <= 4096 {
++        let scene = p.host.scroll_scene()
++        let delta = y - c.casts[i].origin_y
++        let reuse = scene != 0 && scene == c.casts[i].scene && c.casts[i].loader == c.frames[0].loader &&
++            p.host.view.style_pass == c.casts[i].style_pass && p.host.db.version == c.casts[i].fonts &&
++            width == c.casts[i].last_w && height == c.casts[i].last_h &&
++            scale == c.casts[i].scale && clip.x == c.casts[i].origin_x &&
++            delta != 0.0 && delta == delta.round() && delta.abs() < height.to_f32() * 0.75
++        c.casts[i].scene = scene
++        c.casts[i].loader = c.frames[0].loader.clone()
++        c.casts[i].style_pass = p.host.view.style_pass
++        c.casts[i].fonts = p.host.db.version
++        c.casts[i].scale = scale
++        c.casts[i].origin_x = clip.x
++        c.casts[i].origin_y = y
++        if reuse {
++            let first = if delta > 0.0 { height.to_f32() - delta } else { 0.0 }
++            let strip = base.Rect { x: clip.x, y: (y + first) / scale, w: clip.w, h: delta.abs() / scale }
++            if (try screenshot(mut p, strip, false)) is .Ok(bm) {
++                if bm.w == width && bm.h == delta.abs().to_u32() && p.host.db.version == c.casts[i].fonts {
++                    let rows = Replies.frame(c.casts[i].surface, bm.px, width, height, 0, delta.to_i32())
++                    if rows != 0 {
++                        p.host.o.scale = was
++                        c.casts[i].marks = marks
++                        publish_rows(mut c, i, rows, delta.to_i32())
++                        return
++                    }
++                }
++            }
++        }
++    } else { c.casts[i].scene = 0 }
+     let shot = try screenshot(mut p, clip, false)
+     p.host.o.scale = was
+     c.casts[i].at = std.perf.now_ns()
+     c.casts[i].marks = marks
+-    let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
+-    let direct = c.casts[i].surface.len() == 32
++    let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => { c.casts[i].scene = 0; return } }
+     let same = c.casts[i].every == 1 && w == c.casts[i].last_w && h == c.casts[i].last_h
+     // A one-frame surface already holds the previous pixels. Avoid hashing
+     // the entire raster for each resize, animation or scroll.
+@@ -124,16 +181,12 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+         c.casts[i].seen += 1
+         if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
+     }
+-    let status = if direct { Replies.frame(c.casts[i].surface, px, if same { 1 } else { 0 }) } else { 0 }
+-    if status == 2 { return }
+-    c.casts[i].last_w = if status == 1 { w } else { 0 }
+-    c.casts[i].last_h = if status == 1 { h } else { 0 }
+-    if status == 1 {
+-        c.casts[i].sent += 1
+-        c.casts[i].waiting += 1
+-        let session = c.casts[i].session
+-        let payload = "{\"bloodSurface\":${q(c.casts[i].surface)},\"width\":$w,\"height\":$h,\"sessionId\":${c.casts[i].sent}}"
+-        c.emit_to(session, "Blood.frame", payload)
++    let rows = if direct { Replies.frame(c.casts[i].surface, px, w, h, if same { 1 } else { 0 }, 0) } else { 0 }
++    if rows == std.u64.MAX { return }
++    c.casts[i].last_w = if rows != 0 { w } else { 0 }
++    c.casts[i].last_h = if rows != 0 { h } else { 0 }
++    if rows != 0 {
++        publish_rows(mut c, i, rows, 0)
+         return
+     }
+     let img = image.Image { w, h, pixels: move px }
+diff --git a/pkg/app/worker.blood b/pkg/app/worker.blood
+index 6455c0f..0f42183 100644
+--- a/pkg/app/worker.blood
++++ b/pkg/app/worker.blood
+@@ -10,7 +10,7 @@ pub const WORKER_ARG: str = "__worker"
+ /// descriptor numbers.
+ pub shareable extern service Sys {
+     @target(os: "windows")
+-    fn win_frame(key: [u8], pixels: [u8], compare: i32) -> i32 = "bb_frame";
++    fn win_frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64 = "bb_frame";
+     @target(os: "windows")
+     fn win_spawn(port: i32) -> i32 = "bb_spawn";
+     @target(os: "windows")
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index e28974a..6209dde 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -124,6 +124,14 @@ pub fn Host.ensure_style(mut h: Host) {
+     if !h.cssom.anims.is_empty() { sample_motion(mut h) }
+ }
+ 
++/// A selection, mutable picture or animation can change without a DOM edit.
++pub fn Host.scroll_scene(h: Host) -> u64 {
++    if h.view.layout_dirty || h.view.sheets_dirty || h.view.selected_range.is_some() ||
++       h.dom.selection.range.is_some() || !h.cssom.anims.is_empty() || !h.pictures.items.is_empty() ||
++       !h.view.frames.is_empty() { return 0 }
++    paint.scroll_scene(h.view.tree, h.doc, h.view.styles)
++}
++
+ /// Bring `h.view.tree` up to date, styles first.
+ pub fn Host.ensure_layout(mut h: Host) { h.layout_for("geometry") }
+ 
+diff --git a/pkg/paint/render.blood b/pkg/paint/render.blood
+index 13d8d9d..e1e328a 100644
+--- a/pkg/paint/render.blood
++++ b/pkg/paint/render.blood
+@@ -120,6 +120,24 @@ priv fn scene_cache_key(tree: layout.Tree, doc: dom.Document, styles: css.Styles
+     if h == 0 { 1 } else { h }
+ }
+ 
++/// Only plain, stationary content can be translated as a single layer.
++/// Include layout geometry and nested scroll offsets in the existing scene key.
++pub fn scroll_scene(tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> u64 {
++    if !tree.pins.is_empty() || styles.pool.is_empty() || styles.motion != 0 { return 0 }
++    for s in styles.pool {
++        if s.position is .Sticky | .Fixed || changes_canvas(s) || !s.box_shadows.is_empty() { return 0 }
++        for layer in s.bg_layers { if !(layer.image is .None) { return 0 } }
++    }
++    for t in styles.texts { if !t.shadows.is_empty() { return 0 } }
++    for n in doc.nodes {
++        let a = n.name
++        if a == base.atom.CANVAS || a == base.atom.IFRAME || a == base.atom.VIDEO ||
++           a == base.atom.IMG || a == base.atom.SVG || a == base.atom.OBJECT || a == base.atom.EMBED ||
++           a == base.atom.INPUT || a == base.atom.TEXTAREA || a == base.atom.SELECT { return 0 }
++    }
++    scene_cache_key(tree, doc, styles)
++}
++
+ /// Give the caller a bounded visible decode batch. A scheduler may opt out
+ /// of any job. Only exact-size requests can consume a result at draw time.
+ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.Styles,mut db:fonts.FontDb,images:Images,o:Options,
