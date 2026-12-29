@@ -119,6 +119,68 @@ setTimeout(()=>emit(1),450);
 </script>"""
 
 
+STATIC = b"""<!doctype html><style>
+html{color-scheme:dark;scrollbar-width:thin}
+body{margin:0;height:3000px;background:#10805e}
+</style>"""
+
+
+def static_dark(hwnd, _):
+    """Measure a real held arrow and snap-back without any script in the page."""
+    scale = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96
+    w, h = gui.GetClientRect(hwnd)[2:]
+    top = round(86 * scale)
+    x = w - round(5 * scale)
+
+    def post(msg, px, py, buttons=0):
+        gui.PostMessage(hwnd, msg, buttons, win32api.MAKELONG(px, py))
+
+    def thumb():
+        column = helpers["capture"](hwnd)[top+round(12*scale):h-round(12*scale), x].astype(np.int16)
+        mask = np.logical_or((np.abs(column-159) <= 2).all(axis=1),
+                             (np.abs(column-209) <= 2).all(axis=1))
+        rows = np.flatnonzero(mask)
+        if len(rows) < 15:
+            return None
+        return int(rows[0]) + top + round(12*scale)
+
+    def until(check):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            y = thumb()
+            if y is not None and check(y):
+                return y
+            time.sleep(.04)
+        raise AssertionError(f"Dark thin thumb did not reach expected position, y={y}")
+
+    initial = until(lambda y: abs(y-top-12*scale) < 5)
+    image = helpers["capture"](hwnd).astype(np.int16)
+    row = image[h//2]
+    track = np.flatnonzero((np.abs(row-44) <= 2).all(axis=1))
+    assert abs(len(track) - 10*scale) <= 2, f"Unexpected thin width {len(track)}"
+    bottom = h - round(6*scale)
+    post(wc.WM_MOUSEMOVE, x, bottom)
+    post(wc.WM_LBUTTONDOWN, x, bottom, wc.MK_LBUTTON)
+    try:
+        # A single 40 px line moves the thumb by less than 10 DIP.
+        until(lambda y: y > initial + 25*scale)
+    finally:
+        post(wc.WM_LBUTTONUP, x, bottom)
+    time.sleep(.25)
+    origin = thumb()
+    assert origin is not None
+    grab = origin + round(30*scale)
+    post(wc.WM_LBUTTONDOWN, x, grab, wc.MK_LBUTTON)
+    try:
+        post(wc.WM_MOUSEMOVE, x, grab + 160, wc.MK_LBUTTON)
+        until(lambda y: y > origin + 100)
+        post(wc.WM_MOUSEMOVE, x-round(160*scale), grab + 160, wc.MK_LBUTTON)
+        until(lambda y: abs(y-origin) <= 2)
+    finally:
+        post(wc.WM_LBUTTONUP, x-round(160*scale), grab + 160)
+    print("PASS: dark thin track and thumb, held arrow repeat, sideways snap-back")
+
+
 def overlay(hwnd, reports):
     scale = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96
     w, h = gui.GetClientRect(hwnd)[2:]
@@ -163,5 +225,6 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "out/Blood Desktop/blood-desktop.exe")
     with patch.dict(os.environ, BLOOD_DESKTOP_SCROLLBARS="classic"):
         helpers["run"](binary.resolve(), PAGE, exercise)
+        helpers["run"](binary.resolve(), STATIC, static_dark)
     with patch.dict(os.environ, BLOOD_DESKTOP_SCROLLBARS="overlay"):
         helpers["run"](binary.resolve(), OVERLAY, overlay)
