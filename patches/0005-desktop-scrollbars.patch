@@ -65,15 +65,20 @@ index 31e0ac3..e117081 100644
                  incremental: j_bool(v, "bloodIncremental", false)
                  snap_scroll: j_bool(v, "bloodSnapScroll", false)
                  session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
-@@ -72,6 +75,7 @@ priv fn page_marks(mut p: web.Page) -> u64 {
+@@ -72,6 +75,12 @@ priv fn page_marks(mut p: web.Page) -> u64 {
          h.push_u32_le(p.host.view.style_pass.to_u32())
          h.push_u32_le(p.host.view.scroll.x.to_bits())
          h.push_u32_le(p.host.view.scroll.y.to_bits())
-+        if p.host.bar_width > 0.0 { h.push_u64_le(p.host.cssom.moves) }
++        if p.host.bar_width > 0.0 {
++            h.push_u64_le(p.host.cssom.moves)
++            h.push_u32_le(p.host.bar_width.to_bits())
++            h.push_u32_le(p.host.bar_thin.to_bits())
++            h.push_u32_le(if p.host.bar_overlay { 1 } else { 0 })
++        }
          h.push_u32_le(p.host.view.size.w.to_bits())
          h.push_u32_le(p.host.view.size.h.to_bits())
          h.push_u32_le(p.host.view.images.len().to_u32())
-@@ -115,12 +119,41 @@ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32) {
+@@ -115,12 +124,41 @@ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32) {
      c.emit_to(session, "Blood.frame", payload)
  }
  
@@ -275,6 +280,19 @@ index aef1a5c..409c918 100644
      /// Index of the document now in `doc` and `view`: 0 is the page itself, others are frames.
      pub at: u32
      /// Every other document, by index. The entry at `at` holds nothing of use.
+diff --git a/pkg/engine/web/host_lend.blood b/pkg/engine/web/host_lend.blood
+--- a/pkg/engine/web/host_lend.blood
++++ b/pkg/engine/web/host_lend.blood
+@@ -20,6 +20,9 @@ priv fn lend_host(mut a: Host, mut b: Host) {
+     std.mem.swap(mut a.gl_pool, mut b.gl_pool)
+     std.mem.swap(mut a.view, mut b.view)
+     std.mem.swap(mut a.o, mut b.o)
++    std.mem.swap(mut a.bar_width, mut b.bar_width)
++    std.mem.swap(mut a.bar_thin, mut b.bar_thin)
++    std.mem.swap(mut a.bar_overlay, mut b.bar_overlay)
+     std.mem.swap(mut a.at, mut b.at)
+     std.mem.swap(mut a.parked, mut b.parked)
+     std.mem.swap(mut a.tops, mut b.tops)
 diff --git a/pkg/engine/web/input_keyboard.blood b/pkg/engine/web/input_keyboard.blood
 index 1c13ff9..08cf48f 100644
 --- a/pkg/engine/web/input_keyboard.blood
