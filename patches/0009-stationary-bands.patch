@@ -1,0 +1,485 @@
+diff --git a/pkg/engine/web/scroll_fixed.blood b/pkg/engine/web/scroll_fixed.blood
+new file mode 100644
+index 0000000..7e101db
+--- /dev/null
++++ b/pkg/engine/web/scroll_fixed.blood
+@@ -0,0 +1,479 @@
++/// Stationary fixed/sticky rows for direct (row-shifting) scroll reuse.
++namespace web
++
++/// Slack for comparing CSS pixel positions computed through the same formulas.
++priv const FIXED_EPS: f32 = 0.001
++
++@derive(Copy)
++priv struct FixedBand {
++    box: u32
++    rect: base.Rect
++}
++
++/// Return the stationary top and bottom CSS row counts for a direct scroll.
++///
++/// `delta` is the new CSS scroll Y minus the old CSS scroll Y, and `Host` is
++/// already at the new scroll position. The result is:
++/// - `(-1, -1)`: the fixed/sticky situation is not safe for row reuse; the
++///   caller must paint a complete viewport frame and send `scrollRows = 0`.
++/// - `(0, 0)`: no stationary rows are needed (no fixed/sticky elements, or
++///   only elements that move with the content, or only elements offscreen).
++/// - `(top, bottom)`: rows `[0, top)` and `[height - bottom, height)` are
++///   fully stationary and opaque and may be left alone. Rows
++///   `[top, height - bottom)` translate by `-delta`. `top` and/or `bottom`
++///   may be zero.
++///
++/// The helper is conservative: translucent, filtered, transformed, shadowed,
++/// rounded, partially covering, non-integer, non-device-aligned, overlapping
++/// or transitioning fixed/sticky boxes all return `(-1, -1)`.
++pub fn Host.scroll_fixed_bands(mut h: Host, delta: i32) -> (i32, i32) {
++    h.ensure_layout()
++    if !h.view.tree.boxes.is_empty() { h.view.tree.repin(h.view.scroll) }
++    let t: view layout.Tree = h.view.tree
++    let st: view css.Styles = h.view.styles
++    if t.boxes.is_empty() { return (0, 0) }
++    let any_fixed = false
++    for b in 0u32..t.boxes.len().to_u32() {
++        let id = t.boxes[b].style
++        if id >= st.pool.len() { continue }
++        let s: view css.ComputedStyle = st.pool[id]
++        if s.position is .Fixed | .Sticky { any_fixed = true; break }
++    }
++    if !any_fixed { return (0, 0) }
++    // A fixed/sticky box without a pin is positioned in transformed or
++    // otherwise content-relative geometry and translates with the page.
++    if t.pins.is_empty() { return (0, 0) }
++    if delta == 0 { return (-1, -1) }
++    if h.view.phone.is_some() { return (-1, -1) }
++    let (shown, _zoom) = h.shown_size()
++    let width = shown.w
++    let height = shown.h
++    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return (-1, -1) }
++    if height != height.round() { return (-1, -1) }
++    let rows = height.to_i32()
++    if rows < 2 { return (-1, -1) }
++    let scale = h.o.scale
++    if !scale.is_finite() || scale <= 0.0 { return (-1, -1) }
++    // The page viewport scrolls downwards only. Reversed vertical overflow is
++    // not row translated here.
++    if t.boxes[0].scroll_back & 2 != 0 { return (-1, -1) }
++    let scroll_x = h.view.scroll.x
++    let scroll_y = h.view.scroll.y
++    let old_y = scroll_y - delta.to_f32()
++    if !scroll_x.is_finite() || !scroll_y.is_finite() || !old_y.is_finite() { return (-1, -1) }
++    if scroll_y < 0.0 || old_y < 0.0 { return (-1, -1) }
++    let pinned: Vec<u32> = []
++    for i in 0..t.pins.len() { pinned.push(t.pins[i].box) }
++    let stationaries: Vec<FixedBand> = []
++    let old_vp = base.Point { x: scroll_x, y: old_y }
++    let new_vp = base.Point { x: scroll_x, y: scroll_y }
++    for i in 0..t.pins.len() {
++        let pin = t.pins[i]
++        let b = pin.box
++        if b == 0 || b >= t.boxes.len().to_u32() { return (-1, -1) }
++        let id = t.boxes[b].style
++        if id >= st.pool.len() { return (-1, -1) }
++        let s: view css.ComputedStyle = st.pool[id]
++        if pin.port == 0 {
++            if pin.fixed {
++                if !(s.position is .Fixed) { return (-1, -1) }
++                let pr = t.page_rect(b)
++                let rect = base.Rect { x: pr.x - scroll_x, y: pr.y - scroll_y, w: pr.w, h: pr.h }
++                let reach = fixed_ink_reach(st, s)
++                if !in_viewport(rect, reach, width, height) { continue }
++                if !stationary_style_ok(t, st, b, s, rect) { return (-1, -1) }
++                if !subtree_inside(t, b, rect, new_vp) { return (-1, -1) }
++                stationaries.push(FixedBand { box: b, rect })
++            } else {
++                if !(s.position is .Sticky) { return (-1, -1) }
++                if pin_ancestor(t, b, pinned) { return (-1, -1) }
++                let old_rect = sticky_screen_rect(t, pin, old_vp)
++                let pr = t.page_rect(b)
++                let new_rect = base.Rect { x: pr.x - scroll_x, y: pr.y - scroll_y, w: pr.w, h: pr.h }
++                if (new_rect.x - old_rect.x).abs() > FIXED_EPS { return (-1, -1) }
++                let moved = new_rect.y - old_rect.y
++                if (moved + delta.to_f32()).abs() <= FIXED_EPS {
++                    // The sticky box translates with its content at both ends.
++                    continue
++                }
++                if moved.abs() > FIXED_EPS { return (-1, -1) }
++                let reach = fixed_ink_reach(st, s)
++                if !in_viewport(new_rect, reach, width, height) { continue }
++                if !stationary_style_ok(t, st, b, s, new_rect) { return (-1, -1) }
++                if !subtree_inside(t, b, new_rect, new_vp) { return (-1, -1) }
++                stationaries.push(FixedBand { box: b, rect: new_rect })
++            }
++        } else {
++            // A sticky box in a nested scrollport follows the page unless one
++            // of its ancestors is a viewport pin, which is not modeled.
++            if pin.fixed { return (-1, -1) }
++            if pin_ancestor(t, b, pinned) { return (-1, -1) }
++        }
++    }
++    if stationaries.is_empty() { return (0, 0) }
++    // Classic desktop scrollbars reserve layout space outside the page's
++    // initial containing block; fixed edges then do not coincide with the
++    // bitmap's right/bottom edges. Overlay scrollbars do not reserve space.
++    if h.bar_width > 0.0 && !h.bar_overlay && h.view.parent == NO_SLOT { return (-1, -1) }
++    if t.spliced { return (-1, -1) }
++    if st.motion != 0 { return (-1, -1) }
++    if h.view.selected_range.is_some() || h.dom.selection.range.is_some() { return (-1, -1) }
++    // Clip to the viewport and require visible vertical edges to be whole
++    // CSS rows. Fractional edges would partially cover a row with scrolling
++    // content beneath.
++    let bands: Vec<FixedBand> = []
++    for i in 0..stationaries.len() {
++        let r = stationaries[i].rect
++        if r.bottom() <= 0.0 || r.y >= height || r.right() <= 0.0 || r.x >= width { continue }
++        let x0 = std.f32.max(r.x, 0.0)
++        let x1 = std.f32.min(r.right(), width)
++        let y0 = std.f32.max(r.y, 0.0)
++        let y1 = std.f32.min(r.bottom(), height)
++        if x1 <= x0 || y1 <= y0 { continue }
++        if y0 != y0.round() || y1 != y1.round() { return (-1, -1) }
++        bands.push(FixedBand { box: stationaries[i].box, rect: base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } })
++    }
++    if bands.is_empty() { return (0, 0) }
++    let ranges: Vec<(i32, i32)> = []
++    for i in 0..bands.len() {
++        let a = bands[i].rect.y.round().to_i32()
++        let z = bands[i].rect.bottom().round().to_i32()
++        if z > a { ranges.push((a, z)) }
++    }
++    if ranges.is_empty() { return (0, 0) }
++    ranges.sort_by { a, b => a.0.cmp(b.0) }
++    let merged: Vec<(i32, i32)> = []
++    for r in ranges {
++        if merged.is_empty() {
++            merged.push((r.0, r.1))
++        } else {
++            let last = merged[merged.len() - 1]
++            if r.0 <= last.1 {
++                if r.1 > last.1 { merged[merged.len() - 1] = (last.0, r.1) }
++            } else {
++                merged.push((r.0, r.1))
++            }
++        }
++    }
++    let top: i32 = 0
++    let bottom: i32 = 0
++    if merged.len() == 1 {
++        let a = merged[0].0
++        let z = merged[0].1
++        if a == 0 && z < rows {
++            top = z
++        } else if z == rows && a > 0 {
++            bottom = rows - a
++        } else {
++            return (-1, -1)
++        }
++    } else if merged.len() == 2 {
++        let a0 = merged[0].0
++        let z0 = merged[0].1
++        let a1 = merged[1].0
++        let z1 = merged[1].1
++        if a0 == 0 && z1 == rows && z0 < a1 {
++            top = z0
++            bottom = rows - a1
++        } else {
++            return (-1, -1)
++        }
++    } else {
++        return (-1, -1)
++    }
++    if top <= 0 && bottom <= 0 { return (0, 0) }
++    if top + bottom >= rows { return (-1, -1) }
++    // Every reserved row must be covered across the full viewport width by
++    // stationary opaque boxes.
++    for r in 0..top {
++        if !row_covered(bands, r, width) { return (-1, -1) }
++    }
++    for r in rows - bottom..rows {
++        if !row_covered(bands, r, width) { return (-1, -1) }
++    }
++    // The scroll must fit in the content rows between the bands and land on
++    // whole device rows.
++    let content = rows - top - bottom
++    let step = if delta < 0 { -delta } else { delta }
++    if step > content { return (-1, -1) }
++    if !device_aligned(height, scale) || !device_aligned(top.to_f32(), scale) ||
++       !device_aligned(bottom.to_f32(), scale) || !device_aligned(delta.to_f32(), scale) ||
++       !device_aligned(scroll_y, scale) || !device_aligned(old_y, scale) { return (-1, -1) }
++    if !bands_clear_of_content(t, st, stationaries, top, bottom, rows, width, scroll_x, scroll_y, delta) {
++        return (-1, -1)
++    }
++    (top, bottom)
++}
++
++priv fn device_aligned(v: f32, scale: f32) -> bool {
++    let d = v * scale
++    (d - d.round()).abs() <= FIXED_EPS
++}
++
++/// A box is in the viewport, allowing for ink outside its border box.
++priv fn in_viewport(r: base.Rect, reach: f32, w: f32, h: f32) -> bool {
++    r.x - reach < w && r.right() + reach > 0.0 && r.y - reach < h && r.bottom() + reach > 0.0
++}
++
++priv fn fixed_ink_reach(st: view css.Styles, s: view css.ComputedStyle) -> f32 {
++    let reach: f32 = 0.0
++    for sh in s.box_shadows {
++        if !sh.inset {
++            let e = std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 1.5 + sh.spread
++            if e > reach { reach = e }
++        }
++    }
++    for f in s.filters {
++        let e = match f {
++            .Blur(sigma) => sigma * 3.0
++            .DropShadow(sh) => std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 3.0
++            .Reference(_) => 1024.0
++            _ => 0.0
++        }
++        if e > reach { reach = e }
++    }
++    if !s.backdrop_filters.is_empty() {
++        if reach < 1024.0 { reach = 1024.0 }
++    }
++    if !(s.outline.style is .None | .Hidden) && s.outline.width > 0.0 {
++        let e = s.outline.width + std.f32.max(s.outline_offset, 0.0) + 1.0
++        if e > reach { reach = e }
++    }
++    if s.text < st.texts.len() {
++        for sh in st.texts[s.text].shadows {
++            let e = std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 1.5
++            if e > reach { reach = e }
++        }
++    }
++    reach
++}
++
++/// Whether a stationary fixed/sticky box is an opaque, unrounded rectangle
++/// with no effects of its own and no translucent/effectful ancestor.
++priv fn stationary_style_ok(t: view layout.Tree, st: view css.Styles, b: u32, s: view css.ComputedStyle, r: base.Rect) -> bool {
++    if !(t.boxes[b].kind is .Block | .Flex | .Grid | .Replaced) { return false }
++    if !(s.opacity >= 1.0) { return false }
++    if s.background.a != 255 { return false }
++    if !s.transform.is_empty() || !s.filters.is_empty() || !s.backdrop_filters.is_empty() { return false }
++    if s.blend != 0 || s.isolate { return false }
++    if !s.clip_path.is_empty() { return false }
++    if !s.box_shadows.is_empty() { return false }
++    if !(s.outline.style is .None | .Hidden) && s.outline.width > 0.0 { return false }
++    if s.contain != 0 || s.content_visibility_hidden || s.perspective { return false }
++    if s.will_change_stacking || s.will_change_contains { return false }
++    for l in s.mask_layers { if !(l.image is .None) { return false } }
++    if !s.bg_layers.is_empty() {
++        let last = s.bg_layers[s.bg_layers.len() - 1]
++        if !(last.clip is .BorderBox) { return false }
++    }
++    if s.text >= st.texts.len() { return false }
++    let ts: view css.TextStyle = st.texts[s.text]
++    if !(ts.visibility is .Visible) { return false }
++    if !ts.shadows.is_empty() { return false }
++    for i in 0u64..4 {
++        let rx = st.resolve(s.radius[i].x, r.w)
++        let ry = st.resolve(s.radius[i].y, r.h)
++        if rx > 0.0 && ry > 0.0 { return false }
++    }
++    // An effectful ancestor (opacity, filter, transform, blend, mask, clip)
++    // changes the pixels or the position of this element as a whole.
++    let at = t.boxes[b].parent
++    let steps: u64 = 0
++    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
++        steps += 1
++        let id = t.boxes[at].style
++        if id < st.pool.len() {
++            let a: view css.ComputedStyle = st.pool[id]
++            if !(a.opacity >= 1.0) || !a.transform.is_empty() || !a.filters.is_empty() ||
++               !a.backdrop_filters.is_empty() || a.blend != 0 || !a.clip_path.is_empty() ||
++               a.isolate || a.contain != 0 { return false }
++            for l in a.mask_layers { if !(l.image is .None) { return false } }
++            if a.overflow_x is .Clip || a.overflow_y is .Clip { return false }
++        }
++        at = t.boxes[at].parent
++    }
++    true
++}
++
++/// All rendered descendants of a stationary box must stay inside its opaque
++/// border box; overflow outside would carry scrolling content's pixels into
++/// the stationary band.
++priv fn subtree_inside(t: view layout.Tree, root: u32, area: base.Rect, scroll: base.Point) -> bool {
++    let todo: Vec<u32> = []
++    let c = t.boxes[root].first
++    while c != layout.NONE {
++        todo.push(c)
++        c = t.boxes[c].next
++    }
++    let seen: u64 = 0
++    while (try todo.pop()).ok() is .Some(x) {
++        seen += 1
++        if seen > t.boxes.len() { return false }
++        let pr = t.page_rect(x)
++        let r = base.Rect { x: pr.x - scroll.x, y: pr.y - scroll.y, w: pr.w, h: pr.h }
++        if r.w > 0.0 && r.h > 0.0 {
++            if r.x < area.x - FIXED_EPS || r.right() > area.right() + FIXED_EPS ||
++               r.y < area.y - FIXED_EPS || r.bottom() > area.bottom() + FIXED_EPS { return false }
++        }
++        let c2 = t.boxes[x].first
++        while c2 != layout.NONE {
++            todo.push(c2)
++            c2 = t.boxes[c2].next
++        }
++    }
++    true
++}
++
++/// The viewport-relative rectangle Tree.repin would give `pin` at `vp`,
++/// without changing the tree. Only valid when no ancestor is pinned.
++priv fn sticky_screen_rect(t: view layout.Tree, pin: layout.Pin, vp: base.Point) -> base.Rect {
++    let n = pin.box
++    let a = pin.port
++    let p = t.boxes[n].origin
++    if p == layout.NONE || p >= t.boxes.len().to_u32() { return base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
++    let parent = t.page_rect(p)
++    let port = if a == 0 {
++        let r0 = t.page_rect(0)
++        r0.offset(vp.x, vp.y)
++    } else { t.page_rect(a) }
++    let border = t.boxes[a].border
++    let natural_x = parent.x - t.boxes[p].scroll_x + pin.x
++    let natural_y = parent.y - t.boxes[p].scroll_y + pin.y
++    let nx = natural_x
++    let ny = natural_y
++    let width = t.boxes[n].w
++    let height = t.boxes[n].h
++    let side = pin.inset
++    if nx + width > port.right() - border.r - side.r { nx = port.right() - border.r - side.r - width }
++    if ny + height > port.bottom() - border.b - side.b { ny = port.bottom() - border.b - side.b - height }
++    if nx < port.x + border.l + side.l { nx = port.x + border.l + side.l }
++    if ny < port.y + border.t + side.t { ny = port.y + border.t + side.t }
++    let bd = t.boxes[p].border
++    let pad = t.boxes[p].padding
++    let pw = if p == a { t.boxes[p].scroll_w } else { parent.w - bd.l - bd.r }
++    let ph = if p == a { t.boxes[p].scroll_h } else { parent.h - bd.t - bd.b }
++    let start = if p == a && t.boxes[p].scrolls_left { parent.w - bd.r - pw } else { bd.l }
++    let min_x = start + pad.l - pin.x
++    let min_y = bd.t + pad.t - pin.y
++    let max_x = start + pw - pad.r - width - pin.x
++    let max_y = bd.t + ph - pad.b - height - pin.y
++    let dx = positioned_clamp(nx - natural_x, std.f32.min(min_x, 0.0), std.f32.max(max_x, 0.0))
++    let dy = positioned_clamp(ny - natural_y, std.f32.min(min_y, 0.0), std.f32.max(max_y, 0.0))
++    let page_x = pin.x + dx + parent.x - t.boxes[p].scroll_x
++    let page_y = pin.y + dy + parent.y - t.boxes[p].scroll_y
++    base.Rect { x: page_x - vp.x, y: page_y - vp.y, w: width, h: height }
++}
++
++priv fn positioned_clamp(v: f32, lo: f32, hi: f32) -> f32 {
++    std.f32.max(std.f32.min(v, hi), lo)
++}
++
++priv fn pin_ancestor(t: view layout.Tree, b: u32, pinned: Vec<u32>) -> bool {
++    let at = t.boxes[b].parent
++    let steps: u64 = 0
++    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
++        steps += 1
++        for x in pinned { if x == at { return true } }
++        at = t.boxes[at].parent
++    }
++    false
++}
++
++/// Whether a row across the full viewport width is covered by the given
++/// clipped stationary rectangles.
++priv fn row_covered(bands: Vec<FixedBand>, row: i32, width: f32) -> bool {
++    let y = row.to_f32()
++    let reach: f32 = 0.0
++    let guard: u64 = 0
++    loop {
++        guard += 1
++        if guard > bands.len() + 2 { break }
++        let next = reach
++        for i in 0..bands.len() {
++            let r = bands[i].rect
++            if r.y <= y && r.bottom() > y && r.x <= reach && r.right() > next { next = r.right() }
++        }
++        if next <= reach { break }
++        reach = next
++        if reach >= width { return true }
++    }
++    reach >= width
++}
++
++/// Whether any non-stationary positioned box that can paint above a
++/// stationary box crosses either band at the old or new scroll position.
++priv fn bands_clear_of_content(t: view layout.Tree, st: view css.Styles, stationaries: Vec<FixedBand>,
++    top: i32, bottom: i32, rows: i32, width: f32, scroll_x: f32, scroll_y: f32, delta: i32) -> bool {
++    let min_level: i32 = 1000000000
++    for i in 0..stationaries.len() {
++        let b = stationaries[i].box
++        if stationary_negative_stack(t, st, b) { return false }
++        let lv = positioned_level(t, st, b)
++        if lv < min_level { min_level = lv }
++    }
++    let top_f = top.to_f32()
++    let bottom_f = (rows - bottom).to_f32()
++    for b in 1u32..t.boxes.len().to_u32() {
++        let id = t.boxes[b].style
++        if id >= st.pool.len() { continue }
++        let s: view css.ComputedStyle = st.pool[id]
++        let item = !(s.position is .Static) || !s.transform.is_empty() || !(s.opacity >= 1.0) ||
++            !s.filters.is_empty() || !s.backdrop_filters.is_empty() || !s.clip_path.is_empty() ||
++            s.blend != 0 || s.isolate || s.will_change_stacking
++        if !item { continue }
++        if in_stationary(t, b, stationaries) { continue }
++        let pr = t.page_rect(b)
++        let r = base.Rect { x: pr.x - scroll_x, y: pr.y - scroll_y, w: pr.w, h: pr.h }
++        if r.w <= 0.0 || r.h <= 0.0 { continue }
++        let old = r.offset(0.0, delta.to_f32())
++        let cross_new = r.x < width && r.right() > 0.0 && (r.y < top_f && r.bottom() > 0.0 || r.y < rows.to_f32() && r.bottom() > bottom_f)
++        let cross_old = old.x < width && old.right() > 0.0 && (old.y < top_f && old.bottom() > 0.0 || old.y < rows.to_f32() && old.bottom() > bottom_f)
++        if !cross_new && !cross_old { continue }
++        if positioned_level(t, st, b) >= min_level { return false }
++    }
++    true
++}
++
++priv fn positioned_level(t: view layout.Tree, st: view css.Styles, b: u32) -> i32 {
++    let level: i32 = 0
++    let at = b
++    let steps: u64 = 0
++    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
++        steps += 1
++        let id = t.boxes[at].style
++        if id < st.pool.len() {
++            let s: view css.ComputedStyle = st.pool[id]
++            if !(s.position is .Static) && s.z_index is .Some(z) && z > level { level = z }
++        }
++        at = t.boxes[at].parent
++    }
++    level
++}
++
++priv fn stationary_negative_stack(t: view layout.Tree, st: view css.Styles, b: u32) -> bool {
++    let at = b
++    let steps: u64 = 0
++    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
++        steps += 1
++        let id = t.boxes[at].style
++        if id < st.pool.len() {
++            let s: view css.ComputedStyle = st.pool[id]
++            if !(s.position is .Static) && s.z_index is .Some(z) && z < 0 { return true }
++        }
++        at = t.boxes[at].parent
++    }
++    false
++}
++
++priv fn in_stationary(t: view layout.Tree, b: u32, stationaries: Vec<FixedBand>) -> bool {
++    let at = b
++    let steps: u64 = 0
++    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
++        steps += 1
++        for i in 0..stationaries.len() {
++            if stationaries[i].box == at { return true }
++        }
++        at = t.boxes[at].parent
++    }
++    false
++}

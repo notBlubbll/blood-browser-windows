@@ -1,0 +1,1163 @@
+diff --git a/pkg/paint/paint_cache_tests.blood b/pkg/paint/paint_cache_tests.blood
+new file mode 100644
+index 0000000..73a19f7
+--- /dev/null
++++ b/pkg/paint/paint_cache_tests.blood
+@@ -0,0 +1,101 @@
++namespace paint
++
++priv struct CardPage { t: layout.Tree, d: dom.Document, s: css.Styles, db: fonts.FontDb }
++
++priv fn card_page(bg: str, shadow: str) -> CardPage {
++    let d = dom.Document.new()
++    let root = d.create_element("html")
++    d.append(d.root, root)
++    let body = d.create_element("body")
++    d.append(root, body)
++    let card = d.create_element("div")
++    d.append(body, card)
++    d.set_attr(card, base.atom.STYLE, "width:80px;height:50px;margin-top:200px;background:$bg;box-shadow:$shadow;border-radius:8px")
++    let e = css.Engine.new(css.Media { width: 100.0, height: 500.0 })
++    e.set_sheets([css.parse_sheet("html,body{display:block;margin:0}body{min-height:500px}", "")])
++    let st = e.style_all(mut d)
++    let db = fonts.FontDb.new()
++    let t = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: base.Size { w: 100.0, h: 500.0 } })
++    CardPage { t, d, s: st, db }
++}
++
++priv fn card_shot(mut cache: Cache, mut pg: CardPage, o: Options) -> raster.Bitmap {
++    render_with(mut cache, pg.t, pg.d, pg.s, mut pg.db, Images.new(), o)
++}
++
++test "paint cache reuses card shadow and gradient while scrolling with exact pixels" {
++    let pg = card_page("linear-gradient(90deg,#ff0000,#0000ff)", "0 4px 12px #00000080")
++    let cache = Cache.new()
++    let o1 = Options { clip: base.Rect { x: 0.0, y: 100.0, w: 100.0, h: 200.0 }, scale: 1.0, backdrop: base.WHITE }
++    let a = card_shot(mut cache, mut pg, o1)
++    let fresh_a = render(pg.t, pg.d, pg.s, mut pg.db, Images.new(), o1)
++    assert a.px == fresh_a.px
++    let st1 = Cache.paint_stats(cache)
++    assert st1.shadow_misses >= 1 && st1.shadow_entries >= 1
++    assert st1.gradient_misses >= 1 && st1.gradient_entries >= 1
++
++    // Scroll by 37 CSS pixels: the card moves by a whole, non-multiple-of-8 shift.
++    let o2 = Options { clip: base.Rect { x: 0.0, y: 137.0, w: 100.0, h: 200.0 }, scale: 1.0, backdrop: base.WHITE }
++    let b = card_shot(mut cache, mut pg, o2)
++    let fresh_b = render(pg.t, pg.d, pg.s, mut pg.db, Images.new(), o2)
++    assert b.px == fresh_b.px
++    assert b.px != a.px
++    let st2 = Cache.paint_stats(cache)
++    assert st2.shadow_hits > st1.shadow_hits
++    assert st2.gradient_hits > st1.gradient_hits
++    assert st2.shadow_entries == st1.shadow_entries
++    assert st2.gradient_entries == st1.gradient_entries
++
++    // Scale participates in both keys, and the scaled output matches fresh paint.
++    let o3 = Options { clip: base.Rect { x: 0.0, y: 100.0, w: 100.0, h: 200.0 }, scale: 2.0, backdrop: base.WHITE }
++    let c = card_shot(mut cache, mut pg, o3)
++    let fresh_c = render(pg.t, pg.d, pg.s, mut pg.db, Images.new(), o3)
++    assert c.px == fresh_c.px
++    let st3 = Cache.paint_stats(cache)
++    assert st3.shadow_misses > st2.shadow_misses
++    assert st3.gradient_misses > st2.gradient_misses
++}
++
++test "paint cache keys gradient colour and shadow geometry, and clears on invalidation" {
++    let pg = card_page("linear-gradient(90deg,#ff0000,#0000ff)", "0 4px 12px #00000080")
++    let cache = Cache.new()
++    let o = Options { clip: base.Rect { x: 0.0, y: 100.0, w: 100.0, h: 200.0 }, scale: 1.0, backdrop: base.WHITE }
++    let a = card_shot(mut cache, mut pg, o)
++    let fresh_a = render(pg.t, pg.d, pg.s, mut pg.db, Images.new(), o)
++    assert a.px == fresh_a.px
++    let st1 = Cache.paint_stats(cache)
++
++    // Gradient colours change: gradient misses, the colour-independent shadow mask hits.
++    let coloured = card_page("linear-gradient(90deg,#00ff00,#ffff00)", "0 4px 12px #ff000080")
++    let b = card_shot(mut cache, mut coloured, o)
++    let fresh_b = render(coloured.t, coloured.d, coloured.s, mut coloured.db, Images.new(), o)
++    assert b.px == fresh_b.px
++    assert b.px != a.px
++    let st2 = Cache.paint_stats(cache)
++    assert st2.gradient_misses > st1.gradient_misses
++    assert st2.gradient_entries > st1.gradient_entries
++    assert st2.shadow_hits > st1.shadow_hits
++    assert st2.shadow_entries == st1.shadow_entries
++
++    // Shadow geometry changes: a new mask, exact output.
++    let moved = card_page("linear-gradient(90deg,#00ff00,#ffff00)", "0 8px 20px #ff000080")
++    let c = card_shot(mut cache, mut moved, o)
++    let fresh_c = render(moved.t, moved.d, moved.s, mut moved.db, Images.new(), o)
++    assert c.px == fresh_c.px
++    let st3 = Cache.paint_stats(cache)
++    assert st3.shadow_misses > st2.shadow_misses
++    assert st3.shadow_entries > st2.shadow_entries
++
++    // Explicit invalidation drops pixels but not counters.
++    Cache.clear_paint_cache(mut cache)
++    let cleared = Cache.paint_stats(cache)
++    assert cleared.shadow_entries == 0 && cleared.gradient_entries == 0
++    assert cleared.shadow_bytes == 0 && cleared.gradient_bytes == 0
++    assert cleared.shadow_misses == st3.shadow_misses && cleared.gradient_misses == st3.gradient_misses
++    let d = card_shot(mut cache, mut moved, o)
++    let fresh_d = render(moved.t, moved.d, moved.s, mut moved.db, Images.new(), o)
++    assert d.px == fresh_d.px
++    let st4 = Cache.paint_stats(cache)
++    assert st4.shadow_misses > cleared.shadow_misses && st4.gradient_misses > cleared.gradient_misses
++    assert st4.shadow_entries == 1 && st4.gradient_entries == 1
++}
+diff --git a/pkg/paint/render.blood b/pkg/paint/render.blood
+index c37d8f5..28f6b96 100644
+--- a/pkg/paint/render.blood
++++ b/pkg/paint/render.blood
+@@ -19,21 +19,33 @@ pub struct Cache {
+     priv scene_pass: u64 = 0
+     /// Only callers that invalidate via `scene_for` / `forget_scene` opt into Scene reuse.
+     priv scene_armed: bool = false
++    /// Bounded reusable shadow masks and gradient colour fields.
++    priv raster_cache: raster.PaintCache = raster.PaintCache.new()
+ }
+ 
+ pub fn Cache.new() -> Cache { Cache { glyphs: new_glyphs(), decoded: Map.new() } }
+ 
++/// Counters and memory use of the reusable shadow and gradient paint caches.
++pub fn Cache.paint_stats(c: Cache) -> raster.PaintCacheStats { c.raster_cache.stats() }
++
++/// Drop cached shadow and gradient pixels after a document/style invalidation.
++pub fn Cache.clear_paint_cache(mut c: Cache) { c.raster_cache.clear() }
++
+ /// Layout can change without a new document version, as when an image or font arrives.
+ pub fn Cache.forget_scene(mut c: Cache) {
+     c.cached_scene = .None
+     c.scene_armed = false
++    c.raster_cache.clear()
+ }
+ 
+ /// Documents share a cache, and animations restyle without a new version.
+ /// Opts `c` into Scene reuse; direct `render_with` callers without layout/style
+ /// invalidation leave the cache unarmed and rebuild the Scene on each call.
+ pub fn Cache.scene_for(mut c: Cache, doc: u32, style_pass: u64) {
+-    if c.scene_doc != doc || c.scene_pass != style_pass { c.cached_scene = .None }
++    if c.scene_doc != doc || c.scene_pass != style_pass {
++        c.cached_scene = .None
++        c.raster_cache.clear()
++    }
+     c.scene_doc = doc
+     c.scene_pass = style_pass
+     c.scene_armed = true
+@@ -158,6 +170,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
+         raster.Canvas.over(raster.Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255) })
+     } else { raster.Canvas.new(w, h) }
+     canvas.bound_work()
++    canvas.attach_paint_cache(std.mem.replace(mut cache.raster_cache, raster.PaintCache.new()))
+     let key = if cache.scene_armed { scene_cache_key(tree, doc, styles) } else { 0 }
+     let scene = if key != 0 && key == cache.scene_key && cache.cached_scene.is_some() {
+         match std.mem.replace(mut cache.cached_scene, .None) {
+@@ -197,6 +210,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
+     }
+     p.cache.pending.clear()
+     cache = move p.cache
++    cache.raster_cache = p.c.canvas.take_paint_cache()
+     if key != 0 {
+         cache.scene_key = key
+         cache.cached_scene = .Some(move scene)
+diff --git a/pkg/raster/canvas.blood b/pkg/raster/canvas.blood
+index 53111cb..b39075a 100644
+--- a/pkg/raster/canvas.blood
++++ b/pkg/raster/canvas.blood
+@@ -33,6 +33,8 @@ pub struct Canvas {
+     priv most: u64 = 0xffff_ffff_ffff_ffff
+     priv scan: Scan
+     priv line: Vec<u8>
++    /// Reusable expensive paint (shadow masks, gradient colour fields).
++    priv paint_cache: Option<PaintCache> = .None
+ }
+ 
+ @derive(Copy)
+@@ -320,6 +322,8 @@ fn Canvas.afford(mut c: Canvas, w: u32, h: u32, each: u64) -> bool {
+ }
+ 
+ pub fn Canvas.fill(mut c: Canvas, p: Path, rule: FillRule, s: Source, blend: Blend) {
++    if blend is .SrcOver && c.half.is_empty() && is_gradient_source(s) &&
++       c.gradient_fill_cached(p, rule, s) { return }
+     let ink = Ink { sh: shader(s, c.m), tex: Texture {}, alpha: 255, blend }
+     c.fill_ink(p, c.m, rule, ink, no_image())
+ }
+@@ -518,7 +522,7 @@ fn Canvas.fill_texture(mut c: Canvas, p: Path, rule: FillRule, img: Bitmap, m: b
+ }
+ 
+ /// Draws coverage in one colour at device pixel (`x`, `y`) plus the mask's own offset.
+-fn Canvas.cover(mut c: Canvas, m: Mask, x: i32, y: i32, px: u32, table: u64) {
++fn Canvas.cover(mut c: Canvas, m: view Mask, x: i32, y: i32, px: u32, table: u64) {
+     if c.clip.is_empty() || m.a.len() < m.w.to_u64() * m.h.to_u64() { return }
+     let l = x.wrapping_add(m.x)
+     let t = y.wrapping_add(m.y)
+diff --git a/pkg/raster/filter.blood b/pkg/raster/filter.blood
+index aa6e163..109b5b4 100644
+--- a/pkg/raster/filter.blood
++++ b/pkg/raster/filter.blood
+@@ -583,6 +583,7 @@ pub fn Canvas.shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color)
+         return
+     }
+     if c.clip.is_empty() || c.work > c.most || box_shadow(mut c, shape, s, color) { return }
++    if s <= WIDE && c.general_shadow_cached(shape, s, color) { return }
+     let m = if s > WIDE { c.wide_shadow(shape, s) } else { c.shadow_mask(shape, s) }
+     if !c.afford(m.w, m.h, 25) { return }
+     if s <= WIDE { blur_mask(mut m, s) }
+diff --git a/pkg/raster/paint_cache.blood b/pkg/raster/paint_cache.blood
+new file mode 100644
+index 0000000..e4be744
+--- /dev/null
++++ b/pkg/raster/paint_cache.blood
+@@ -0,0 +1,612 @@
++/// Bounded, reusable caches for expensive shadow masks and CSS gradients.
++///
++/// Entries are keyed by every device-space input that determines their
++/// pixels. Translating the same page by whole device pixels (the common
++/// scroll case) canonicalizes to the same key and is painted at the new
++/// clip offset. Geometry, transform/scale, gradient colours and stops are
++/// part of the key, so changes miss instead of reusing stale paint.
++namespace raster
++
++/// Bounds for the reusable paint cache. Both maps use bounded FIFO eviction.
++pub const PAINT_CACHE_SHADOW_BYTES: u64 = 16_777_216
++pub const PAINT_CACHE_GRADIENT_BYTES: u64 = 33_554_432
++pub const PAINT_CACHE_SHADOW_ENTRIES: u64 = 128
++pub const PAINT_CACHE_GRADIENT_ENTRIES: u64 = 64
++pub const PAINT_CACHE_MAX_SHADOW_PIXELS: u64 = 4_194_304
++pub const PAINT_CACHE_MAX_GRADIENT_PIXELS: u64 = 524_288
++
++@derive(Copy, Eq, Show, Default)
++pub struct PaintCacheStats {
++    pub shadow_hits: u64
++    pub shadow_misses: u64
++    pub shadow_entries: u64
++    pub shadow_bytes: u64
++    pub shadow_evictions: u64
++    pub gradient_hits: u64
++    pub gradient_misses: u64
++    pub gradient_entries: u64
++    pub gradient_bytes: u64
++    pub gradient_evictions: u64
++}
++
++priv struct ShadowKey {
++    verbs: Vec<Verb>
++    pts: Vec<base.Point>
++    a: f32
++    b: f32
++    c: f32
++    d: f32
++    e: f32
++    f: f32
++    sigma: f32
++    x0: i32
++    y0: i32
++    w: u32
++    h: u32
++}
++
++priv struct ShadowEntry { key: ShadowKey, mask: Mask, bytes: u64 }
++
++priv struct GradientKey {
++    source: Source
++    a: f32
++    b: f32
++    c: f32
++    d: f32
++    e: f32
++    f: f32
++    x0: i32
++    y0: i32
++    w: u32
++    h: u32
++}
++
++priv struct GradientEntry { key: GradientKey, colors: Vec<f32>, bytes: u64 }
++
++/// Owned by `paint.Cache` between frames and attached to the render `Canvas`.
++pub struct PaintCache {
++    priv shadows: Vec<ShadowEntry>
++    priv shadow_bytes: u64
++    priv shadow_hits: u64
++    priv shadow_misses: u64
++    priv shadow_evictions: u64
++    priv gradients: Vec<GradientEntry>
++    priv gradient_bytes: u64
++    priv gradient_hits: u64
++    priv gradient_misses: u64
++    priv gradient_evictions: u64
++}
++
++pub fn PaintCache.new() -> PaintCache {
++    PaintCache {
++        shadows: [], shadow_bytes: 0, shadow_hits: 0, shadow_misses: 0, shadow_evictions: 0
++        gradients: [], gradient_bytes: 0, gradient_hits: 0, gradient_misses: 0, gradient_evictions: 0
++    }
++}
++
++pub fn PaintCache.stats(c: PaintCache) -> PaintCacheStats {
++    PaintCacheStats {
++        shadow_hits: c.shadow_hits, shadow_misses: c.shadow_misses
++        shadow_entries: c.shadows.len(), shadow_bytes: c.shadow_bytes
++        shadow_evictions: c.shadow_evictions
++        gradient_hits: c.gradient_hits, gradient_misses: c.gradient_misses
++        gradient_entries: c.gradients.len(), gradient_bytes: c.gradient_bytes
++        gradient_evictions: c.gradient_evictions
++    }
++}
++
++/// Drop cached pixels without losing the counters.
++pub fn PaintCache.clear_shadows(mut c: PaintCache) {
++    c.shadows.clear()
++    c.shadow_bytes = 0
++}
++
++pub fn PaintCache.clear_gradients(mut c: PaintCache) {
++    c.gradients.clear()
++    c.gradient_bytes = 0
++}
++
++pub fn PaintCache.clear(mut c: PaintCache) {
++    c.clear_shadows()
++    c.clear_gradients()
++}
++
++pub fn Canvas.attach_paint_cache(mut c: Canvas, move cache: PaintCache) {
++    c.paint_cache = .Some(move cache)
++}
++
++pub fn Canvas.take_paint_cache(mut c: Canvas) -> PaintCache {
++    match std.mem.replace(mut c.paint_cache, .None) {
++        .Some(cache) => move cache
++        .None => PaintCache.new()
++    }
++}
++
++pub fn Canvas.paint_cache_stats(c: Canvas) -> PaintCacheStats {
++    if c.paint_cache is .Some(pc) { return pc.stats() }
++    PaintCacheStats {
++        shadow_hits: 0, shadow_misses: 0, shadow_entries: 0, shadow_bytes: 0, shadow_evictions: 0
++        gradient_hits: 0, gradient_misses: 0, gradient_entries: 0, gradient_bytes: 0, gradient_evictions: 0
++    }
++}
++
++/// Split the integer device translation from the transform. Two frames of a
++/// scrolled page differ only by this integer shift, so their canonical
++/// transform (and all later keys) match.
++priv fn canonical(m: base.Affine) -> Option<(i32, i32, base.Affine)> {
++    if !(m.e.is_finite() && m.f.is_finite()) { return .None }
++    let fx = std.f32.floor(m.e)
++    let fy = std.f32.floor(m.f)
++    if fx < -100_000_000.0 || fx > 100_000_000.0 || fy < -100_000_000.0 || fy > 100_000_000.0 { return .None }
++    let e = m.e - fx
++    let f = m.f - fy
++    .Some((fx.to_i32(), fy.to_i32(), base.Affine {
++        a: m.a, b: m.b, c: m.c, d: m.d
++        e: if e == 0.0 { 0.0 } else { e }
++        f: if f == 0.0 { 0.0 } else { f }
++    }))
++}
++
++priv fn same_stops(a: view Vec<Stop>, b: view Vec<Stop>) -> bool {
++    if a.len() != b.len() { return false }
++    for i in 0..a.len() {
++        if a[i].at != b[i].at || a[i].color != b[i].color { return false }
++    }
++    true
++}
++
++priv fn same_source(a: view Source, b: view Source) -> bool {
++    match a {
++        .Solid(c) => { if b is .Solid(d) { return c == d }; false }
++        .Linear { from, to, stops, spread, straight } => {
++            match b {
++                .Linear { from: f2, to: t2, stops: s2, spread: sp2, straight: st2 } =>
++                    from == f2 && to == t2 && spread == sp2 && straight == st2 && same_stops(stops, s2)
++                _ => false
++            }
++        }
++        .Radial { c0, r0, c1, r1, stops, spread, map, straight } => {
++            match b {
++                .Radial { c0: a0, r0: ar0, c1: a1, r1: ar1, stops: s2, spread: sp2, map: m2, straight: st2 } =>
++                    c0 == a0 && r0 == ar0 && c1 == a1 && r1 == ar1 && spread == sp2 && map == m2 &&
++                    straight == st2 && same_stops(stops, s2)
++                _ => false
++            }
++        }
++        .Conic { center, angle, stops, spread, straight } => {
++            match b {
++                .Conic { center: c2, angle: a2, stops: s2, spread: sp2, straight: st2 } =>
++                    center == c2 && angle == a2 && spread == sp2 && straight == st2 && same_stops(stops, s2)
++                _ => false
++            }
++        }
++    }
++}
++
++pub fn is_gradient_source(s: Source) -> bool { s is .Linear | .Radial | .Conic }
++
++priv fn shadow_matches(k: view ShadowKey, shape: view Path, m: base.Affine, sigma: f32,
++    x0: i32, y0: i32, w: u32, h: u32) -> bool {
++    if k.a != m.a || k.b != m.b || k.c != m.c || k.d != m.d || k.e != m.e || k.f != m.f { return false }
++    if k.sigma != sigma || k.x0 != x0 || k.y0 != y0 || k.w != w || k.h != h { return false }
++    if k.verbs.len() != shape.verbs.len() || k.pts.len() != shape.pts.len() { return false }
++    for i in 0..k.verbs.len() { if k.verbs[i] != shape.verbs[i] { return false } }
++    for i in 0..k.pts.len() {
++        if k.pts[i].x != shape.pts[i].x || k.pts[i].y != shape.pts[i].y { return false }
++    }
++    true
++}
++
++/// Look up a shadow mask. Increments hit or miss counters.
++priv fn find_shadow(mut c: PaintCache, shape: view Path, m: base.Affine, sigma: f32,
++    x0: i32, y0: i32, w: u32, h: u32) -> Option<u32> {
++    for i in 0..c.shadows.len() {
++        let k: view ShadowKey = c.shadows[i].key
++        if shadow_matches(k, shape, m, sigma, x0, y0, w, h) {
++            c.shadow_hits += 1
++            return .Some(i.to_u32())
++        }
++    }
++    c.shadow_misses += 1
++    .None
++}
++
++priv fn shadow_key_bytes(shape: view Path) -> u64 {
++    128 + shape.verbs.len() * 4 + shape.pts.len() * 8
++}
++
++priv fn source_stops(s: view Source) -> u64 {
++    match s {
++        .Linear { stops, .. } => stops.len()
++        .Radial { stops, .. } => stops.len()
++        .Conic { stops, .. } => stops.len()
++        _ => 0
++    }
++}
++
++/// Store a mask and its exact key. Old entries are dropped until both limits hold.
++priv fn store_shadow(mut c: PaintCache, shape: view Path, m: base.Affine, sigma: f32, move mask: Mask) -> u32 {
++    let pixels = mask.w.to_u64() * mask.h.to_u64()
++    if pixels == 0 || pixels > PAINT_CACHE_MAX_SHADOW_PIXELS { return 0xFFFF_FFFF }
++    let need = mask.a.len() + shadow_key_bytes(shape)
++    if need > PAINT_CACHE_SHADOW_BYTES { return 0xFFFF_FFFF }
++    while c.shadows.len() >= PAINT_CACHE_SHADOW_ENTRIES || c.shadow_bytes + need > PAINT_CACHE_SHADOW_BYTES {
++        if c.shadows.len() == 0 { return 0xFFFF_FFFF }
++        let old = c.shadows.remove(0) ?? return 0xFFFF_FFFF
++        c.shadow_bytes -= old.bytes
++        c.shadow_evictions += 1
++    }
++    let key = ShadowKey {
++        verbs: shape.verbs.clone(), pts: shape.pts.clone()
++        a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f, sigma
++        x0: mask.x, y0: mask.y, w: mask.w, h: mask.h
++    }
++    c.shadow_bytes += need
++    c.shadows.push(ShadowEntry { key, mask, bytes: need })
++    c.shadows.len().to_u32() - 1
++}
++
++/// The analytic rounded/plain rectangle coverage as a canonical mask.
++priv fn analytic_mask(k: Kernel, r: base.Rect, rs: Radii, b: Box, mc: base.Affine,
++    x0: i32, y0: i32, x1: i32, y1: i32) -> Mask {
++    let w = (x1 - x0).to_u64()
++    let h = (y1 - y0).to_u64()
++    let cols: Vec<f32> = Vec.with_capacity(w)
++    for i in 0..w {
++        let x = (x0 + i.to_i32()).to_f32()
++        cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
++    }
++    let row: Vec<f32> = Vec.filled(w, 0.0)
++    let a = mc.apply(r.x, r.y)
++    let z = mc.apply(r.right(), r.bottom())
++    let stride = corner_stride(k)
++    let out: Vec<u8> = Vec.filled(w * h, 0u8)
++    for j in 0..h {
++        let y = y0 + j.to_i32()
++        let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
++        if v < 0.001 { continue }
++        for i in 0..w { row[i] = cols[i] * v }
++        wedge(k, mut row, x0, y, a.x, a.y, mc.a, mc.d, rs.tl, stride)
++        wedge(k, mut row, x0, y, z.x, a.y, -mc.a, mc.d, rs.tr, stride)
++        wedge(k, mut row, x0, y, a.x, z.y, mc.a, -mc.d, rs.bl, stride)
++        wedge(k, mut row, x0, y, z.x, z.y, -mc.a, -mc.d, rs.br, stride)
++        let at = j * w
++        for i in 0..w { out[at + i] = (row[i] + 0.5).to_u8() }
++    }
++    Mask { x: x0, y: y0, w: w.to_u32(), h: h.to_u32(), a: out }
++}
++
++/// Analytic box shadow through the shared mask cache. `true` means painted
++/// (or deliberately skipped at the work limit), and `box_shadow` is done.
++fn Canvas.analytic_cached(mut c: Canvas, shape: view Path, k: Kernel, sigma: f32, r: base.Rect, rs: Radii,
++    b: Box, x0: i32, y0: i32, x1: i32, y1: i32, color: base.Color) -> bool {
++    if c.paint_cache is .None { return false }
++    let w = (x1 - x0).to_u32()
++    let h = (y1 - y0).to_u32()
++    if w.to_u64() * h.to_u64() > PAINT_CACHE_MAX_SHADOW_PIXELS ||
++       shape.pts.len() > 4096 || shape.verbs.len() > 4096 { return false }
++    let .Some((kx, ky, mc)) = canonical(c.m) else { return false }
++    let cx0 = x0 - kx
++    let cy0 = y0 - ky
++    let .Some(pc) = std.mem.replace(mut c.paint_cache, .None) else { return false }
++    let found = find_shadow(mut pc, shape, mc, sigma, cx0, cy0, w, h)
++    let at = if found is .Some(i) { i } else {
++        let .Some(bc) = upright(mc, r) else { c.paint_cache = .Some(move pc); return false }
++        let mask = analytic_mask(k, r, rs, bc, mc, cx0, cy0, cx0 + w.to_i32(), cy0 + h.to_i32())
++        store_shadow(mut pc, shape, mc, sigma, move mask)
++    }
++    if at != 0xFFFF_FFFF {
++        let mask: view Mask = pc.shadows[at].mask
++        c.paint_analytic_mask(mask, k, b, x0, y0, x1, y1, color)
++    }
++    c.paint_cache = .Some(move pc)
++    true
++}
++
++/// Paint rows of a canonical analytic mask at the current canvas position.
++fn Canvas.paint_analytic_mask(mut c: Canvas, mask: view Mask, k: Kernel, b: Box,
++    x0: i32, y0: i32, x1: i32, y1: i32, color: base.Color) {
++    let n = (x1 - x0).to_u64()
++    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
++    let none = no_image()
++    c.touch(x0, y0, x1, y1)
++    c.scan.begin(x0, y0, n.to_u32(), (y1 - y0).to_u32())
++    c.scan.need_row()
++    for j in 0..c.scan.h {
++        let y = y0 + j.to_i32()
++        let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
++        if v < 0.001 { continue }
++        let at = j.to_u64() * n
++        for i in 0..n { c.scan.cov[i] = mask.a[at + i] }
++        c.scan.runs.clear()
++        c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })
++        clip_runs(mut c.scan, c.clip, c.masks, y)
++        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, none, mut c.line)
++    }
++}
++
++/// General (blurred) shadow through the shared mask cache. Only called for
++/// sigma <= WIDE, whose mask depends only on the window and canonical m.
++fn Canvas.general_shadow_cached(mut c: Canvas, shape: Path, s: f32, color: base.Color) -> bool {
++    if c.paint_cache is .None { return false }
++    let .Some(b) = device_bounds(shape, c.m) else { return false }
++    let reach = spread_of(s)
++    let x0 = imax(to_px(b.x0.floor()) - reach, c.clip.x0 - reach)
++    let y0 = imax(to_px(b.y0.floor()) - reach, c.clip.y0 - reach)
++    let x1 = imin(to_px(b.x1.ceil()) + reach, c.clip.x1 + reach)
++    let y1 = imin(to_px(b.y1.ceil()) + reach, c.clip.y1 + reach)
++    if x1 <= x0 || y1 <= y0 { return false }
++    let w64 = (x1 - x0).to_u64()
++    let h64 = (y1 - y0).to_u64()
++    if w64 * h64 > PAINT_CACHE_MAX_SHADOW_PIXELS ||
++       shape.pts.len() > 4096 || shape.verbs.len() > 4096 { return false }
++    if !c.afford(w64.to_u32(), h64.to_u32(), 25) { return true }
++    let .Some((kx, ky, mc)) = canonical(c.m) else { return false }
++    let w = w64.to_u32()
++    let h = h64.to_u32()
++    let cx0 = x0 - kx
++    let cy0 = y0 - ky
++    let .Some(pc) = std.mem.replace(mut c.paint_cache, .None) else { return false }
++    let found = find_shadow(mut pc, shape, mc, s, cx0, cy0, w, h)
++    let at = if found is .Some(i) { i } else {
++        let sc = Scan.new()
++        sc.begin(cx0, cy0, w, h)
++        let mask = scan_mask(mut sc, shape, mc, .NonZero)
++        blur_mask(mut mask, s)
++        store_shadow(mut pc, shape, mc, s, move mask)
++    }
++    if at != 0xFFFF_FFFF {
++        c.cover(pc.shadows[at].mask, kx, ky, premul(color), 264)
++    }
++    c.paint_cache = .Some(move pc)
++    true
++}
++
++/// Find a matching gradient entry, or build and store its pre-dither colour
++/// field. Returns its index in `c.gradients`, or NONE if it cannot be cached.
++priv fn gradient_entry(mut c: PaintCache, src: view Source, m: base.Affine,
++    x0: i32, y0: i32, w: u32, h: u32) -> Option<u32> {
++    for i in 0..c.gradients.len() {
++        let k: view GradientKey = c.gradients[i].key
++        if k.a == m.a && k.b == m.b && k.c == m.c && k.d == m.d && k.e == m.e && k.f == m.f &&
++           k.x0 == x0 && k.y0 == y0 && k.w == w && k.h == h && same_source(k.source, src) {
++            c.gradient_hits += 1
++            return .Some(i.to_u32())
++        }
++    }
++    c.gradient_misses += 1
++    let stop_count = source_stops(src)
++    if stop_count > 4096 { return .None }
++    let owned: Source = src.to_owned()
++    let sh = shader(owned.clone(), m)
++    if sh.kind is .Nothing { return .None }
++    let pixels = w.to_u64() * h.to_u64()
++    let colors = Vec.filled(pixels * 4, 0.0f32)
++    for row in 0..h.to_u64() {
++        let base = row * w.to_u64() * 4
++        shade_grad_values(sh, x0, y0 + row.to_i32(), w.to_u64(), mut colors[base..base + w.to_u64() * 4])
++    }
++    let need = colors.len() * 4 + 128 + stop_count * 8
++    if need > PAINT_CACHE_GRADIENT_BYTES { return .None }
++    while c.gradients.len() >= PAINT_CACHE_GRADIENT_ENTRIES || c.gradient_bytes + need > PAINT_CACHE_GRADIENT_BYTES {
++        if c.gradients.len() == 0 { return .None }
++        let old = c.gradients.remove(0) ?? return .None
++        c.gradient_bytes -= old.bytes
++        c.gradient_evictions += 1
++    }
++    let key = GradientKey {
++        source: move owned
++        a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f
++        x0, y0, w, h
++    }
++    c.gradient_bytes += need
++    c.gradients.push(GradientEntry { key, colors: move colors, bytes: need })
++    .Some(c.gradients.len().to_u32() - 1)
++}
++
++/// Fill a path from a reusable pre-dither gradient colour field. Falls back
++/// to the ordinary shader path when the request is too large or cannot be
++/// canonicalized. The shape's own scan still provides exact edge coverage.
++fn Canvas.gradient_fill_cached(mut c: Canvas, p: Path, rule: FillRule, s: Source) -> bool {
++    if c.paint_cache is .None || !c.half.is_empty() { return false }
++    let .Some((kx, ky, mc)) = canonical(c.m) else { return false }
++    let .Some(b) = device_bounds(p, mc) else { return false }
++    let px0 = to_px(b.x0.floor())
++    let py0 = to_px(b.y0.floor())
++    let px1 = to_px(b.x1.ceil())
++    let py1 = to_px(b.y1.ceil())
++    if px1 <= px0 || py1 <= py0 { return false }
++    let w = (px1 - px0).to_u32()
++    let h = (py1 - py0).to_u32()
++    if w.to_u64() * h.to_u64() > PAINT_CACHE_MAX_GRADIENT_PIXELS { return false }
++    let .Some(pc) = std.mem.replace(mut c.paint_cache, .None) else { return false }
++    let at = gradient_entry(mut pc, s, mc, px0, py0, w, h)
++    if at is .None { c.paint_cache = .Some(move pc); return false }
++    let idx: u32 = match at {
++        .Some(i) => i
++        .None => { c.paint_cache = .Some(move pc); return false }
++    }
++    let straight = match pc.gradients[idx].key.source { .Linear { straight, .. } | .Radial { straight, .. } | .Conic { straight, .. } => straight, _ => false }
++    let colors: view Vec<f32> = pc.gradients[idx].colors
++    paint_gradient_field(mut c, p, rule, straight, colors, w, h, px0 + kx, py0 + ky)
++    c.paint_cache = .Some(move pc)
++    true
++}
++
++fn shade_grad_values(s: Shader, x: i32, y: i32, n: u64, mut out: [f32]) {
++    let px = x.to_f32() + 0.5
++    let py = y.to_f32() + 0.5
++    let gx = s.inv.a * px + s.inv.c * py + s.inv.e
++    let gy = s.inv.b * px + s.inv.d * py + s.inv.f
++    let step = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
++    let sx = step * splat8(s.inv.a)
++    let sy = step * splat8(s.inv.b)
++    let at: u64 = 0
++    let near: u64 = 0
++    while at < n {
++        let o = at.to_f32()
++        let vx = splat8(gx + o * s.inv.a) + sx
++        let vy = splat8(gy + o * s.inv.b) + sy
++        let t = match s.kind {
++            .Linear => vx
++            .Circles => vsqrt(vx * vx + vy * vy) * splat8(s.p0) + splat8(s.p1)
++            .Cone => cone8(vx, vy, s.p0, s.p1, s.p2)
++            _ => fract8(unit_angle(vx, vy))
++        }
++        let t = match s.spread {
++            .Pad => t
++            .Repeat => fract8(t)
++            .Reflect => {
++                let u = t - splat8(1.0)
++                let w = u - splat8(2.0) * floor8(u * splat8(0.5)) - splat8(1.0)
++                vmax(w, splat8(0.0) - w)
++            }
++        }
++        let p = grad_px(s, t, mut near)
++        let rr = std.simd.f32x8.to_array(p.r)
++        let gg = std.simd.f32x8.to_array(p.g)
++        let bb = std.simd.f32x8.to_array(p.b)
++        let aa = std.simd.f32x8.to_array(p.a)
++        for j in 0..8u64 {
++            if at + j >= n { break }
++            let q = (at + j) * 4
++            out[q] = rr[j]
++            out[q + 1] = gg[j]
++            out[q + 2] = bb[j]
++            out[q + 3] = aa[j]
++        }
++        at += 8
++    }
++}
++
++/// Same interval choice and interpolation as `store_grad`, before dithering.
++fn grad_px(s: Shader, t: simd<f32, 8>, mut near: u64) -> Px8 {
++    let hit = (t >= splat8(s.at[near])) & (t < splat8(s.at[near + 1]))
++    if !std.simd.boolx8.all(hit) {
++        near = interval(s.at, std.simd.f32x8.lane(t, 0))
++        hit = (t >= splat8(s.at[near])) & (t < splat8(s.at[near + 1]))
++    }
++    if std.simd.boolx8.all(hit) {
++        let f = s.f[near]
++        let b = s.b[near]
++        return Px8 {
++            r: splat8(f.r) * t + splat8(b.r)
++            g: splat8(f.g) * t + splat8(b.g)
++            b: splat8(f.b) * t + splat8(b.b)
++            a: splat8(f.a) * t + splat8(b.a)
++        }
++    }
++    let ts = std.simd.f32x8.to_array(t)
++    let r: [f32; 8] = [0.0; 8]
++    let g: [f32; 8] = [0.0; 8]
++    let b: [f32; 8] = [0.0; 8]
++    let a: [f32; 8] = [0.0; 8]
++    for i in 0..8 {
++        let v = ts[i]
++        if v != v { continue }
++        let k = interval(s.at, v)
++        let f = s.f[k]
++        let o = s.b[k]
++        r[i] = f.r * v + o.r
++        g[i] = f.g * v + o.g
++        b[i] = f.b * v + o.b
++        a[i] = f.a * v + o.a
++    }
++    Px8 {
++        r: std.simd.f32x8.from_array(r), g: std.simd.f32x8.from_array(g)
++        b: std.simd.f32x8.from_array(b), a: std.simd.f32x8.from_array(a)
++    }
++}
++
++fn paint_gradient_field(mut c: Canvas, p: Path, rule: FillRule, straight: bool,
++    colors: view Vec<f32>, w: u32, h: u32, gx: i32, gy: i32) {
++    if path_box(p) is .Some(r) && upright(c.m, r) is .Some(b) {
++        c.box_ink_cached(b, straight, colors, w, h, gx, gy)
++        return
++    }
++    let m = c.m
++    if !c.window(p, m) { return }
++    if !c.afford(c.scan.w, c.scan.h, 1) { return }
++    c.touch(c.scan.x, c.scan.y, c.scan.x + c.scan.w.to_i32(), c.scan.y + c.scan.h.to_i32())
++    c.scan.sort_bands()
++    c.scan.need_row()
++    c.need_line(c.scan.w)
++    for row in 0..c.scan.h {
++        if row % BAND == 0 { c.scan.band(row / BAND, rule) }
++        c.scan.resolve(row % BAND, rule)
++        let y = c.scan.y + row.to_i32()
++        clip_runs(mut c.scan, c.clip, c.masks, y)
++        paint_cached_runs(mut c.bm, c.ox, c.oy, c.scan, y, straight, colors, w, h, gx, gy, mut c.line)
++    }
++}
++
++fn Canvas.box_ink_cached(mut c: Canvas, b: Box, straight: bool,
++    colors: view Vec<f32>, w: u32, h: u32, gx: i32, gy: i32) {
++    if c.clip.is_empty() { return }
++    let b = Box { x0: snap(b.x0), y0: snap(b.y0), x1: snap(b.x1), y1: snap(b.y1) }
++    let x0 = imax(c.clip.x0, to_px(b.x0.floor()))
++    let y0 = imax(c.clip.y0, to_px(b.y0.floor()))
++    let x1 = imin(c.clip.x1, to_px(b.x1.ceil()))
++    let y1 = imin(c.clip.y1, to_px(b.y1.ceil()))
++    if x1 <= x0 || y1 <= y0 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), 1) { return }
++    c.touch(x0, y0, x1, y1)
++    c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
++    c.scan.need_row()
++    c.need_line(c.scan.w)
++    for row in 0..c.scan.h {
++        let y = c.scan.y + row.to_i32()
++        c.scan.runs.clear()
++        rect_runs(mut c.scan.runs, b.x0, b.y0, b.x1, b.y1, c.scan.x, c.scan.w, y)
++        clip_runs(mut c.scan, c.clip, c.masks, y)
++        paint_cached_runs(mut c.bm, c.ox, c.oy, c.scan, y, straight, colors, w, h, gx, gy, mut c.line)
++    }
++}
++
++fn paint_cached_runs(mut bm: Bitmap, ox: i32, oy: i32, s: Scan, y: i32, straight: bool,
++    colors: view Vec<f32>, cw: u32, ch: u32, gx: i32, gy: i32, mut line: Vec<u8>) {
++    for r in s.runs {
++        let x0 = s.x + r.x0.to_i32()
++        let n = (r.x1 - r.x0).to_u64()
++        let from = r.x0.to_u64()
++        cached_gradient_row(straight, colors, cw, ch, gx, gy, x0, y, n, mut line)
++        if r.v == FROM_COV {
++            scale_row_cov(mut line[0..n * 4], s.cov[from..from + n])
++        } else {
++            scale_row(mut line[0..n * 4], r.v)
++        }
++        over_row(mut row_of(mut bm, ox, oy, x0, x0 + n.to_i32(), y), line[0..n * 4])
++    }
++}
++
++/// Rebuild the shader's row from cached pre-dither floats and apply the same
++/// run-anchored ordered dither `shade_row` uses.
++fn cached_gradient_row(straight: bool, colors: view Vec<f32>, cw: u32, ch: u32,
++    gx: i32, gy: i32, x: i32, y: i32, n: u64, mut out: [u8]) {
++    let dith = dither8(x.to_u32(), y.to_u32())
++    let row = (y - gy).to_i64()
++    let col0 = (x - gx).to_i64()
++    let at: u64 = 0
++    while at < n {
++        let rr: [f32; 8] = [0.0; 8]
++        let gg: [f32; 8] = [0.0; 8]
++        let bb: [f32; 8] = [0.0; 8]
++        let aa: [f32; 8] = [0.0; 8]
++        for j in 0..8u64 {
++            let ix = at + j
++            if ix >= n { break }
++            let cx = col0 + ix.to_i64()
++            if row < 0 || row >= ch.to_i64() || cx < 0 || cx >= cw.to_i64() { continue }
++            let q = (row.to_u64() * cw.to_u64() + cx.to_u64()) * 4
++            rr[j] = colors[q]
++            gg[j] = colors[q + 1]
++            bb[j] = colors[q + 2]
++            aa[j] = colors[q + 3]
++        }
++        let p = Px8 {
++            r: std.simd.f32x8.from_array(rr), g: std.simd.f32x8.from_array(gg)
++            b: std.simd.f32x8.from_array(bb), a: std.simd.f32x8.from_array(aa)
++        }
++        finish_grad(straight, p, dith, mut out, at * 4)
++        at += 8
++    }
++}
+diff --git a/pkg/raster/paint_cache_tests.blood b/pkg/raster/paint_cache_tests.blood
+new file mode 100644
+index 0000000..6129945
+--- /dev/null
++++ b/pkg/raster/paint_cache_tests.blood
+@@ -0,0 +1,286 @@
++namespace raster
++
++priv fn pc_box(x: f32, y: f32, w: f32, h: f32) -> Path {
++    let p = Path.new()
++    p.rect(base.Rect { x, y, w, h })
++    p
++}
++
++priv fn pc_at(b: Bitmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
++    let i = (y.to_u64() * b.w.to_u64() + x.to_u64()) * 4
++    (b.px[i], b.px[i + 1], b.px[i + 2], b.px[i + 3])
++}
++
++priv struct ShadowShot { bm: Bitmap, cache: PaintCache, stats: PaintCacheStats }
++
++priv fn shadow_shot(move cache: PaintCache, shape: Path, sigma: f32, color: base.Color, m: base.Affine, w: u32, h: u32) -> ShadowShot {
++    let c = Canvas.new(w, h)
++    c.attach_paint_cache(cache)
++    c.set_transform(m)
++    c.shadow(shape, sigma, color)
++    let stats = Canvas.paint_cache_stats(c)
++    let cache = c.take_paint_cache()
++    ShadowShot { bm: Canvas.finish(move c), cache, stats }
++}
++
++priv fn shadow_ref(shape: Path, sigma: f32, color: base.Color, m: base.Affine, w: u32, h: u32) -> Bitmap {
++    let c = Canvas.new(w, h)
++    c.set_transform(m)
++    c.shadow(shape, sigma, color)
++    Canvas.finish(move c)
++}
++
++test "shadow cache reuses across whole-pixel translation, clip and colour, and misses on scale or shape" {
++    let shape = pc_box(20.0, 20.0, 40.0, 30.0)
++    let black = base.BLACK
++    let red = base.Color { r: 255, g: 0, b: 0, a: 200 }
++    let moved = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 7.0, f: 5.0 }
++    let scaled = base.Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }
++
++    let first = shadow_shot(PaintCache.new(), shape.clone(), 4.0, black, base.IDENTITY, 80, 70)
++    assert first.stats.shadow_misses == 1 && first.stats.shadow_hits == 0 && first.stats.shadow_entries == 1
++    assert first.bm.px == shadow_ref(shape.clone(), 4.0, black, base.IDENTITY, 80, 70).px
++
++    // Whole-pixel translation keeps the mask; a different colour must still be applied.
++    let second = shadow_shot(move first.cache, shape.clone(), 4.0, red, moved, 80, 70)
++    assert second.stats.shadow_hits == 1 && second.stats.shadow_misses == 1 && second.stats.shadow_entries == 1
++    assert second.bm.px == shadow_ref(shape.clone(), 4.0, red, moved, 80, 70).px
++
++    // Scale is part of the key.
++    let third = shadow_shot(move second.cache, shape.clone(), 4.0, black, scaled, 160, 140)
++    assert third.stats.shadow_misses == 2 && third.stats.shadow_hits == 1 && third.stats.shadow_entries == 2
++    assert third.bm.px == shadow_ref(shape.clone(), 4.0, black, scaled, 160, 140).px
++
++    // Geometry is part of the key.
++    let other = pc_box(20.0, 20.0, 46.0, 30.0)
++    let fourth = shadow_shot(move third.cache, other.clone(), 4.0, black, base.IDENTITY, 80, 70)
++    assert fourth.stats.shadow_misses == 3 && fourth.stats.shadow_hits == 1
++    assert fourth.bm.px == shadow_ref(other.clone(), 4.0, black, base.IDENTITY, 80, 70).px
++}
++
++test "shadow cache respects clipped output and general blurred masks" {
++    let shape = pc_box(20.0, 20.0, 40.0, 30.0)
++    let moved = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 5.0, f: 6.0 }
++
++    // Analytic mask reused inside a clip that still contains its full window.
++    let c = Canvas.new(100, 90)
++    c.attach_paint_cache(PaintCache.new())
++    c.shadow(shape.clone(), 4.0, base.BLACK)
++    let cache = c.take_paint_cache()
++    let clipped = Canvas.new(100, 90)
++    clipped.attach_paint_cache(move cache)
++    clipped.clip_rect(base.Rect { x: 5.0, y: 5.0, w: 90.0, h: 80.0 })
++    clipped.shadow(shape.clone(), 4.0, base.BLACK)
++    let stats = Canvas.paint_cache_stats(clipped)
++    assert stats.shadow_hits == 1 && stats.shadow_misses == 1
++    let got = clipped.take_paint_cache()
++    let out = Canvas.finish(move clipped)
++    let refc = Canvas.new(100, 90)
++    refc.clip_rect(base.Rect { x: 5.0, y: 5.0, w: 90.0, h: 80.0 })
++    refc.shadow(shape.clone(), 4.0, base.BLACK)
++    assert out.px == Canvas.finish(move refc).px
++
++    // A non-box path goes through the blurred mask path, and is cached too.
++    let tri = Path.new()
++    tri.move_to(15.0, 15.0)
++    tri.line_to(55.0, 18.0)
++    tri.line_to(32.0, 55.0)
++    tri.close()
++    let a = Canvas.new(90, 80)
++    a.attach_paint_cache(got)
++    a.shadow(tri.clone(), 3.0, base.BLACK)
++    let sa = Canvas.paint_cache_stats(a)
++    assert sa.shadow_misses == 2 && sa.shadow_entries == 2
++    let got = a.take_paint_cache()
++    let bm_a = Canvas.finish(move a)
++    let ref_a = Canvas.new(90, 80)
++    ref_a.shadow(tri.clone(), 3.0, base.BLACK)
++    assert bm_a.px == Canvas.finish(move ref_a).px
++
++    // Translating the general mask reuses it byte for byte.
++    let b2 = Canvas.new(90, 80)
++    b2.attach_paint_cache(move got)
++    b2.set_transform(moved)
++    b2.shadow(tri.clone(), 3.0, base.BLACK)
++    let sb = Canvas.paint_cache_stats(b2)
++    assert sb.shadow_hits == 2 && sb.shadow_entries == 2
++    let cache2 = b2.take_paint_cache()
++    let bm_b = Canvas.finish(move b2)
++    let ref_b = Canvas.new(90, 80)
++    ref_b.set_transform(moved)
++    ref_b.shadow(tri.clone(), 3.0, base.BLACK)
++    assert bm_b.px == Canvas.finish(move ref_b).px
++
++    // Fractional translation misses (a different device grid), and still matches fresh.
++    let frac = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 3.5, f: 2.25 }
++    let b3 = Canvas.new(90, 80)
++    b3.attach_paint_cache(move cache2)
++    b3.set_transform(frac)
++    b3.shadow(tri, 3.0, base.BLACK)
++    let sc = Canvas.paint_cache_stats(b3)
++    assert sc.shadow_misses == 3
++    let bm_c = Canvas.finish(move b3)
++    let ref_c = Canvas.new(90, 80)
++    ref_c.set_transform(frac)
++    ref_c.shadow(tri.clone(), 3.0, base.BLACK)
++    assert bm_c.px == Canvas.finish(move ref_c).px
++}
++
++test "gradient cache is exact across translation, clip, colour, scale and kind" {
++    let stops: Vec<Stop> = [Stop { at: 0.0, color: base.Color { r: 255, g: 0, b: 0, a: 255 } }, Stop { at: 1.0, color: base.Color { r: 0, g: 0, b: 255, a: 128 } }]
++    let from = base.Point { x: 4.0, y: 4.0 }
++    let to = base.Point { x: 44.0, y: 4.0 }
++    let shape = pc_box(4.0, 4.0, 40.0, 24.0)
++    let moved = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 11.0, f: 9.0 }
++    let scaled = base.Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }
++
++    let c1 = Canvas.new(64, 48)
++    c1.attach_paint_cache(PaintCache.new())
++    c1.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st1 = Canvas.paint_cache_stats(c1)
++    assert st1.gradient_misses == 1 && st1.gradient_hits == 0 && st1.gradient_entries == 1
++    let cache = c1.take_paint_cache()
++    let bm1 = Canvas.finish(move c1)
++    let ref1 = Canvas.new(64, 48)
++    ref1.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm1.px == Canvas.finish(move ref1).px
++
++    // Arbitrary whole-pixel scroll (not a multiple of 8) still hits, and dither matches.
++    let c2 = Canvas.new(64, 48)
++    c2.attach_paint_cache(move cache)
++    c2.set_transform(moved)
++    c2.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st2 = Canvas.paint_cache_stats(c2)
++    assert st2.gradient_hits == 1 && st2.gradient_misses == 1 && st2.gradient_entries == 1
++    let cache = c2.take_paint_cache()
++    let bm2 = Canvas.finish(move c2)
++    let ref2 = Canvas.new(64, 48)
++    ref2.set_transform(moved)
++    ref2.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm2.px == Canvas.finish(move ref2).px
++
++    // Clip only restricts the blit; the full colour field is reused exactly.
++    let c3 = Canvas.new(64, 48)
++    c3.attach_paint_cache(move cache)
++    c3.clip_rect(base.Rect { x: 8.0, y: 8.0, w: 30.0, h: 18.0 })
++    c3.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st3 = Canvas.paint_cache_stats(c3)
++    assert st3.gradient_hits == 2 && st3.gradient_entries == 1
++    let cache = c3.take_paint_cache()
++    let bm3 = Canvas.finish(move c3)
++    let ref3 = Canvas.new(64, 48)
++    ref3.clip_rect(base.Rect { x: 8.0, y: 8.0, w: 30.0, h: 18.0 })
++    ref3.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm3.px == Canvas.finish(move ref3).px
++
++    // Changed stops miss and match fresh output.
++    let stops2: Vec<Stop> = [Stop { at: 0.0, color: base.Color { r: 0, g: 220, b: 40, a: 255 } }, Stop { at: 1.0, color: base.Color { r: 255, g: 200, b: 0, a: 255 } }]
++    let c4 = Canvas.new(64, 48)
++    c4.attach_paint_cache(move cache)
++    c4.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops2.clone(), spread: .Pad }, .SrcOver)
++    let st4 = Canvas.paint_cache_stats(c4)
++    assert st4.gradient_misses == 2 && st4.gradient_entries == 2
++    let cache = c4.take_paint_cache()
++    let bm4 = Canvas.finish(move c4)
++    let ref4 = Canvas.new(64, 48)
++    ref4.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops2.clone(), spread: .Pad }, .SrcOver)
++    assert bm4.px == Canvas.finish(move ref4).px
++
++    // Scale misses and matches fresh output.
++    let c5 = Canvas.new(128, 96)
++    c5.attach_paint_cache(move cache)
++    c5.set_transform(scaled)
++    c5.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st5 = Canvas.paint_cache_stats(c5)
++    assert st5.gradient_misses == 3 && st5.gradient_entries == 3
++    let cache = c5.take_paint_cache()
++    let bm5 = Canvas.finish(move c5)
++    let ref5 = Canvas.new(128, 96)
++    ref5.set_transform(scaled)
++    ref5.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm5.px == Canvas.finish(move ref5).px
++
++    // Radial and conic sources use the same exact cache.
++    let c6 = Canvas.new(64, 48)
++    c6.attach_paint_cache(move cache)
++    c6.fill(shape.clone(), .NonZero, .Radial { c0: base.Point { x: 24.0, y: 16.0 }, r0: 0.0, c1: base.Point { x: 24.0, y: 16.0 }, r1: 24.0, stops: stops.clone(), spread: .Pad, map: base.IDENTITY }, .SrcOver)
++    let st6 = Canvas.paint_cache_stats(c6)
++    assert st6.gradient_misses == 4 && st6.gradient_hits == 2
++    let cache = c6.take_paint_cache()
++    let bm6 = Canvas.finish(move c6)
++    let ref6 = Canvas.new(64, 48)
++    ref6.fill(shape.clone(), .NonZero, .Radial { c0: base.Point { x: 24.0, y: 16.0 }, r0: 0.0, c1: base.Point { x: 24.0, y: 16.0 }, r1: 24.0, stops: stops.clone(), spread: .Pad, map: base.IDENTITY }, .SrcOver)
++    assert bm6.px == Canvas.finish(move ref6).px
++    let c7 = Canvas.new(64, 48)
++    c7.attach_paint_cache(move cache)
++    c7.fill(shape.clone(), .NonZero, .Conic { center: base.Point { x: 24.0, y: 16.0 }, angle: 0.3, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st7 = Canvas.paint_cache_stats(c7)
++    assert st7.gradient_misses == 5
++    let cache = c7.take_paint_cache()
++    let bm7 = Canvas.finish(move c7)
++    let ref7 = Canvas.new(64, 48)
++    ref7.fill(shape.clone(), .NonZero, .Conic { center: base.Point { x: 24.0, y: 16.0 }, angle: 0.3, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm7.px == Canvas.finish(move ref7).px
++    assert cache.stats().gradient_entries == 5
++
++    // Fractional translation is a different device grid: miss, but exact.
++    let frac = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 3.5, f: 2.25 }
++    let c8 = Canvas.new(64, 48)
++    c8.attach_paint_cache(move cache)
++    c8.set_transform(frac)
++    c8.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    let st8 = Canvas.paint_cache_stats(c8)
++    assert st8.gradient_misses == 6 && st8.gradient_entries == 6
++    let bm8 = Canvas.finish(move c8)
++    let ref8 = Canvas.new(64, 48)
++    ref8.set_transform(frac)
++    ref8.fill(shape.clone(), .NonZero, .Linear { from, to, stops: stops.clone(), spread: .Pad }, .SrcOver)
++    assert bm8.px == Canvas.finish(move ref8).px
++}
++
++test "an oversized analytic shadow falls back instead of disappearing" {
++    let shape = pc_box(10.0, 10.0, 2100.0, 2100.0)
++    let c = Canvas.new(2200, 2200)
++    c.attach_paint_cache(PaintCache.new())
++    c.shadow(shape.clone(), 1.0, base.BLACK)
++    let st = Canvas.paint_cache_stats(c)
++    assert st.shadow_entries == 0 && st.shadow_misses == 0
++    let got = Canvas.finish(move c)
++    let ref = Canvas.new(2200, 2200)
++    ref.shadow(shape, 1.0, base.BLACK)
++    let want = Canvas.finish(move ref)
++    assert pc_at(got, 50, 50).3 > 0
++    assert got.px == want.px
++}
++
++test "paint caches are bounded and clearable" {
++    // Gradient entries are capped by entry count and can be dropped.
++    let c = Canvas.new(8, 8)
++    c.attach_paint_cache(PaintCache.new())
++    let shape = pc_box(0.0, 0.0, 8.0, 8.0)
++    for i in 0u32..(PAINT_CACHE_GRADIENT_ENTRIES.to_u32() + 3) {
++        let stops: Vec<Stop> = [
++            Stop { at: 0.0, color: base.Color { r: ((i * 17) & 255).to_u8(), g: 40, b: 80, a: 255 } }
++            Stop { at: 1.0, color: base.Color { r: 10, g: ((i * 29) & 255).to_u8(), b: 200, a: 255 } }
++        ]
++        c.fill(shape.clone(), .NonZero, .Linear { from: base.Point { x: 0.0, y: 0.0 }, to: base.Point { x: 8.0, y: 0.0 }, stops, spread: .Pad }, .SrcOver)
++    }
++    let st = Canvas.paint_cache_stats(c)
++    assert st.gradient_entries <= PAINT_CACHE_GRADIENT_ENTRIES && st.gradient_evictions >= 3
++    assert st.gradient_bytes <= PAINT_CACHE_GRADIENT_BYTES
++
++    // Shadow entries are capped by entry count; different geometry makes each miss.
++    let s = Canvas.new(8, 8)
++    s.attach_paint_cache(PaintCache.new())
++    for i in 0u32..(PAINT_CACHE_SHADOW_ENTRIES.to_u32() + 2) {
++        let w = 2.0 + i.to_f32() * 0.01
++        s.shadow(pc_box(2.0, 2.0, w, 2.0), 1.0, base.BLACK)
++    }
++    let ss = Canvas.paint_cache_stats(s)
++    assert ss.shadow_entries <= PAINT_CACHE_SHADOW_ENTRIES && ss.shadow_evictions >= 2
++    assert ss.shadow_bytes <= PAINT_CACHE_SHADOW_BYTES
++    let cache = s.take_paint_cache()
++    cache.clear()
++    assert cache.stats().shadow_entries == 0 && cache.stats().gradient_entries == 0
++    assert cache.stats().shadow_bytes == 0 && cache.stats().gradient_bytes == 0
++}
+diff --git a/pkg/raster/shadow.blood b/pkg/raster/shadow.blood
+index 7fab564..77edb4a 100644
+--- a/pkg/raster/shadow.blood
++++ b/pkg/raster/shadow.blood
+@@ -4,7 +4,7 @@ namespace raster
+ 
+ /// Integral of the discrete Gaussian, with linear interpolation for
+ /// fractional edge coverage. Entry i includes tap i-radius.
+-priv struct Kernel { r: i32, sum: Vec<f32> }
++struct Kernel { r: i32, sum: Vec<f32> }
+ 
+ priv fn kernel(s: f32) -> Kernel {
+     let r = spread_of(s)
+@@ -20,7 +20,7 @@ priv fn kernel(s: f32) -> Kernel {
+ }
+ 
+ @inline
+-priv fn Kernel.cdf(k: Kernel, x: f32) -> f32 {
++fn Kernel.cdf(k: Kernel, x: f32) -> f32 {
+     let a = x + k.r.to_f32()
+     if a <= 0.0 { return 0.0 }
+     if a >= (2 * k.r + 1).to_f32() { return 1.0 }
+@@ -53,7 +53,7 @@ priv fn corners(p: Path) -> Option<(base.Rect, Radii)> {
+ /// Integrate only the part of one corner that can reach this scanline.
+ /// Each thin horizontal slice removes an interval from the square corner.
+ /// Split at source pixel boundaries for small sigmas.
+-priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
++fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
+     let w = rad.w * sx
+     let h = rad.h * sy
+     if w == 0.0 || h == 0.0 { return }
+@@ -101,7 +101,7 @@ priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32,
+ 
+ /// A wide kernel changes slowly along a row, so corners take every few columns and join them with lines.
+ /// An eighth of a sigma (the kernel reaches three) stays within a quarter of a level. Narrow ones take each column.
+-priv fn corner_stride(k: Kernel) -> i32 { imax(1, k.r / 24) }
++fn corner_stride(k: Kernel) -> i32 { imax(1, k.r / 24) }
+ 
+ /// What a pixel that a rounded corner reaches counts for in `Canvas.work` when every column is taken:
+ /// up to 34 slices, some 40 ns. Joining sparse columns still costs a quarter of that.
+@@ -140,6 +140,7 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
+         + corner_area(k, x0, y0, x1, y1, z.x, z.y, -rs.br.w * m.a, -rs.br.h * m.d)
+     c.work += area * std.num.max(CORNER_WORK / stride.to_u64(), CORNER_WORK / 4)
+     if c.work > c.most { return true }
++    if c.analytic_cached(shape, k, sigma, r, rs, b, x0, y0, x1, y1, color) { return true }
+     let n = (x1 - x0).to_u64()
+     let cols: Vec<f32> = Vec.with_capacity(n)
+     for i in 0..n {

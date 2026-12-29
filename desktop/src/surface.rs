@@ -16,6 +16,31 @@ pub struct Bitmap {
     pub pixels: Option<Pixels>,
 }
 
+/// Stationary physical rows excluded from `scrollRows` motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scroll {
+    pub top_rows: usize,
+    pub bottom_rows: usize,
+}
+
+/// An engine-authoritative scroll offset relative to `base_frame_id`.
+/// `scroll_rows` follows the shared-memory sign convention: positive moves
+/// existing pixels up (scrolling towards the bottom of the page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollPreview {
+    pub base_frame_id: u64,
+    pub scroll_rows: i64,
+    pub top_rows: usize,
+    pub bottom_rows: usize,
+}
+
+/// Result of parsing an engine `Blood.scrollPreview` notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewUpdate {
+    Apply(ScrollPreview),
+    Clear,
+}
+
 pub enum Pixels {
     Shared { session_id: u64 },
     Png(Vec<u8>),

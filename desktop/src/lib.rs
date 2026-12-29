@@ -94,6 +94,9 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
         if c.browser.closed {
             return 2;
         }
+        if std::mem::take(&mut c.browser.reset_compositor) {
+            c.plan.invalidate();
+        }
         if let Some(bitmap) = &c.browser.pixels {
             // A capped raster is scaled as a single texture to avoid seams
             // between independently filtered strips.
@@ -102,7 +105,28 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
             } else {
                 None
             };
-            c.plan.update(c.browser.frames, bitmap.size, damage);
+            c.plan.update_certified(
+                c.browser.frames,
+                c.browser.frame_id,
+                bitmap.size,
+                damage,
+                c.browser.scroll,
+            );
+        }
+        if let Some(update) = c.browser.scroll_preview.take() {
+            match update {
+                surface::PreviewUpdate::Apply(p) if dpi == u64::from(c.browser.dpi) => {
+                    c.plan.preview(
+                        p.base_frame_id,
+                        p.scroll_rows,
+                        p.top_rows,
+                        p.bottom_rows,
+                    );
+                }
+                _ => {
+                    c.plan.cancel_preview();
+                }
+            }
         }
         let bars = c.bars.poll(&mut c.browser);
         let picking = c.tools.picking;
@@ -155,6 +179,11 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             24 => if c.tools.picking { 5 } else { b.page_cursor() as u64 },
             25 => c.tools.open_side(b),
             26 => c.tools.preferred_side(),
+            // Band revision changes for both authoritative frames and
+            // previews; upload_pending distinguishes the two.
+            27 => c.plan.revision,
+            28 => u64::from(c.plan.upload_pending()),
+            29 => u64::from(c.plan.previewing()),
             10000.. => b
                 .tabs
                 .get((key - 10000) as usize)
@@ -220,7 +249,7 @@ pub unsafe extern "C" fn shell_read(key: u64, index: usize, dst: *mut u8, cap: u
             5 => {
                 let upload = c.plan.upload;
                 let damage = b.damage;
-                return b
+                let len = b
                     .read_frame(|[w, h], frame| {
                         let start = upload.y * w * 4;
                         let len = upload.rows * w * 4;
@@ -243,6 +272,10 @@ pub unsafe extern "C" fn shell_read(key: u64, index: usize, dst: *mut u8, cap: u
                         len
                     })
                     .unwrap_or(0);
+                if len > 0 {
+                    c.plan.uploaded();
+                }
+                return len;
             }
             6 => b
                 .clipboard

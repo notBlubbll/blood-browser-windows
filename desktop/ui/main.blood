@@ -86,6 +86,7 @@ struct State {
     phases: Vec<u64> = []
     status: str = "Starting..."
     frame: u64 = 0
+    revision: u64 = 0
     caption_flags: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
     bands: Vec<u64> = []
@@ -900,13 +901,24 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     let frame = Controller.value(2)
     let w = Controller.value(3)
     let h = Controller.value(4)
+    let revision = Controller.value(27)
     if w == 0 || h == 0 { s.image = ui.ImageId.none(); return true }
-    if s.frame == frame { return true }
+    if s.frame == frame && s.revision == revision { return true }
     if w > 4096 || h > 4096 { return false }
+    let count = Controller.value(17)
+    // A scroll preview changes only the retained band list: no new pixels are
+    // read from shared memory and no frame is acknowledged.
+    if Controller.value(28) == 0 {
+        if s.frame != frame || count == 0 || count > 32 { return false }
+        s.bands.clear()
+        for i in 0..count { s.bands.push(Controller.value(100 + i)) }
+        s.image = ui.ImageId.external(ui.ExternalSlot { raw: (s.bands[0] & 63).to_u32() })
+        s.revision = revision
+        return true
+    }
     let upload = Controller.value(16)
     let slot = ui.ExternalSlot { raw: (upload & 63).to_u32() }
     let rows = (upload >> 19) & 8191
-    let count = Controller.value(17)
     if rows == 0 || rows > h || count == 0 || count > 32 { return false }
     let n = w * rows * 4
     // Grow in chunks instead of allocating a larger staging buffer every move.
@@ -928,6 +940,7 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     for i in 0..count { s.bands.push(Controller.value(100 + i)) }
     s.image = ui.ImageId.external(ui.ExternalSlot { raw: (s.bands[0] & 63).to_u32() })
     s.frame = frame
+    s.revision = revision
     true
 }
 

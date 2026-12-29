@@ -1,6 +1,6 @@
 use crate::{
     engine::Engine,
-    surface::{self, Surface},
+    surface::{self, PreviewUpdate, Scroll, ScrollPreview, Surface},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -487,6 +487,91 @@ fn cursor_expression(x: f32, y: f32) -> String {
     )
 }
 
+/// Parse optional `scrollTopRows`/`scrollBottomRows`. Missing fields default
+/// to 0; malformed values reject the metadata so the frame falls back to a
+/// complete read from the shared mapping.
+pub fn parse_scroll(params: &Value) -> Option<Scroll> {
+    let top_rows = optional_rows(params, "scrollTopRows")?;
+    let bottom_rows = optional_rows(params, "scrollBottomRows")?;
+    Some(Scroll {
+        top_rows,
+        bottom_rows,
+    })
+}
+
+fn optional_rows(params: &Value, key: &str) -> Option<usize> {
+    match params.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= surface::LIMIT as u64)
+            .and_then(|n| usize::try_from(n).ok()),
+    }
+}
+
+/// Damage metadata for a raw `Blood.frame`. Anything malformed or
+/// non-consecutive returns `None`, which makes the compositor read the whole
+/// authoritative frame from shared memory.
+pub fn frame_damage(
+    params: &Value,
+    incremental: bool,
+    raw: bool,
+    last_shared: Option<u64>,
+    frame_id: Option<u64>,
+) -> Option<([i64; 3], Scroll)> {
+    if !incremental || !raw {
+        return None;
+    }
+    if frame_id != last_shared.and_then(|id| id.checked_add(1)) {
+        return None;
+    }
+    let first = params["firstRow"].as_i64()?;
+    let count = params["rowCount"].as_i64()?;
+    let shift = params["scrollRows"].as_i64()?;
+    let scroll = parse_scroll(params)?;
+    Some(([first, count, shift], scroll))
+}
+
+/// Parse `Blood.scrollPreview` relative to the current authoritative frame.
+/// Rejected previews return `PreviewUpdate::Clear` so any earlier preview is
+/// withdrawn instead of left on screen.
+pub fn parse_preview(
+    params: &Value,
+    base_frame_id: u64,
+    surface_key: Option<&str>,
+    allowed: bool,
+) -> PreviewUpdate {
+    if !allowed
+        || base_frame_id == 0
+        || params["baseFrameId"].as_u64() != Some(base_frame_id)
+    {
+        return PreviewUpdate::Clear;
+    }
+    if let Some(surface) = params.get("bloodSurface").filter(|v| !v.is_null()) {
+        if surface.as_str() != surface_key {
+            return PreviewUpdate::Clear;
+        }
+    }
+    let Some(scroll_rows) = params["scrollRows"].as_i64() else {
+        return PreviewUpdate::Clear;
+    };
+    if scroll_rows == 0 {
+        return PreviewUpdate::Clear;
+    }
+    let Some(top_rows) = optional_rows(params, "scrollTopRows") else {
+        return PreviewUpdate::Clear;
+    };
+    let Some(bottom_rows) = optional_rows(params, "scrollBottomRows") else {
+        return PreviewUpdate::Clear;
+    };
+    PreviewUpdate::Apply(ScrollPreview {
+        base_frame_id,
+        scroll_rows,
+        top_rows,
+        bottom_rows,
+    })
+}
+
 pub struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -498,6 +583,16 @@ pub struct Browser {
     resize_in_flight: Option<(u64, [usize; 2], u32)>,
     pub pixels: Option<surface::Bitmap>,
     pub damage: Option<[i64; 3]>,
+    /// Stationary rows certified by the current `Blood.frame`.
+    pub scroll: Scroll,
+    /// Latest `Blood.scrollPreview` that the compositor should apply/clear.
+    pub scroll_preview: Option<PreviewUpdate>,
+    /// Ask the controller to drop previews and force the next frame to be a
+    /// complete authoritative upload.
+    pub reset_compositor: bool,
+    /// Engine `sessionId` of the current shared-memory frame.
+    pub frame_id: u64,
+    preview_blocked: bool,
     // Only the Blood UI host requests desktop gutters and scroll events.
     pub bar_metrics: Option<(u32, u32, bool)>,
     pub scrollbars: Option<Value>,
@@ -541,6 +636,11 @@ impl Browser {
             resize_in_flight: None,
             pixels: None,
             damage: None,
+            scroll: Scroll::default(),
+            scroll_preview: None,
+            reset_compositor: false,
+            frame_id: 0,
+            preview_blocked: false,
             bar_metrics: None,
             scrollbars: None,
             last_shared: None,
@@ -583,6 +683,7 @@ impl Browser {
         match method {
             "Page.navigate" | "Page.reload" => {
                 self.cursor.invalidate();
+                self.block_preview();
                 let generation = self.begin_navigation(self.active);
                 self.pending.insert(id, Request::Navigate(generation));
             }
@@ -598,6 +699,14 @@ impl Browser {
             _ => {}
         }
         id
+    }
+    /// Drop any pending/live scroll preview and require the next frame to be
+    /// a complete authoritative read. Used when the base frame stops being
+    /// valid: navigation, tab activation or viewport change.
+    fn block_preview(&mut self) {
+        self.scroll_preview = None;
+        self.preview_blocked = true;
+        self.reset_compositor = true;
     }
     fn begin_navigation(&mut self, index: usize) -> u64 {
         let Some(t) = self.tabs.get_mut(index) else {
@@ -681,6 +790,7 @@ impl Browser {
     }
     pub fn history_move(&mut self, delta: i64) {
         self.cursor.invalidate();
+        self.block_preview();
         let id = self.command("Page.getNavigationHistory", json!({}));
         if id != 0 {
             self.pending.insert(
@@ -780,6 +890,7 @@ impl Browser {
         if self.size != size || self.dpi != dpi {
             self.size = size;
             self.dpi = dpi;
+            self.block_preview();
             // A busy renderer may still be laying out the previous viewport.
             // Keep only the newest target so frame ACKs don't queue behind
             // the entire mouse trail.
@@ -817,6 +928,11 @@ impl Browser {
         self.pixels = None;
         self.damage = None;
         self.last_shared = None;
+        self.frame_id = 0;
+        self.scroll = Scroll::default();
+        self.scroll_preview = None;
+        self.preview_blocked = true;
+        self.reset_compositor = true;
         self.scrollbars = Some(Value::Null);
         self.surface = None;
         self.direct = false;
@@ -1020,12 +1136,26 @@ impl Browser {
         if tab == Some(self.active) {
             match method {
                 "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
-                    self.cursor.navigate()
+                    self.cursor.navigate();
+                    self.block_preview();
                 }
-                "Page.navigatedWithinDocument" | "Page.loadEventFired" => {
-                    self.cursor.navigate()
+                "Page.navigatedWithinDocument" => {
+                    self.cursor.navigate();
+                    self.block_preview();
                 }
-                "Inspector.targetCrashed" => self.cursor.leave(),
+                "Page.loadEventFired" => self.cursor.navigate(),
+                "Page.frameStartedLoading" => {
+                    if self
+                        .tab()
+                        .is_some_and(|t| t.is_main_frame(p["frameId"].as_str()))
+                    {
+                        self.block_preview();
+                    }
+                }
+                "Inspector.targetCrashed" => {
+                    self.cursor.leave();
+                    self.block_preview();
+                }
                 _ => {}
             }
         }
@@ -1101,6 +1231,21 @@ impl Browser {
             "Blood.scrollbars" if tab == Some(self.active) => {
                 self.scrollbars = Some(v["params"].take());
             }
+            "Blood.scrollPreview" if tab == Some(self.active) => {
+                // Authoritative offset from the engine before it paints the
+                // next frame. Never derived from raw wheel events here.
+                let allowed = self.incremental
+                    && self.direct
+                    && !self.preview_blocked
+                    && self.frames > 0
+                    && self.resize_in_flight.is_none()
+                    && self.pixels.is_some();
+                let update = {
+                    let surface_key = self.surface.as_ref().map(|s| s.key.as_str());
+                    parse_preview(p, self.frame_id, surface_key, allowed)
+                };
+                self.scroll_preview = Some(update);
+            }
             "Blood.frame" | "Page.screencastFrame" => {
                 if tab == Some(self.active) {
                     let raw = method == "Blood.frame";
@@ -1119,20 +1264,25 @@ impl Browser {
                         // Never carry GPU content across a surface activation,
                         // a PNG fallback, or a discontinuity in frame delivery.
                         let number = raw.then(|| p["sessionId"].as_u64()).flatten();
-                        let next = self.last_shared.and_then(|id| id.checked_add(1));
+                        let damage = frame_damage(
+                            p,
+                            self.incremental,
+                            raw,
+                            self.last_shared,
+                            number,
+                        );
                         self.last_shared = number;
-                        self.damage = if self.incremental && raw && number == next {
-                            match (
-                                p["firstRow"].as_i64(),
-                                p["rowCount"].as_i64(),
-                                p["scrollRows"].as_i64(),
-                            ) {
-                                (Some(y), Some(n), Some(d)) => Some([y, n, d]),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
+                        self.frame_id = number.unwrap_or(0);
+                        self.damage = damage.map(|(damage, scroll)| {
+                            self.scroll = scroll;
+                            damage
+                        });
+                        if damage.is_none() {
+                            self.scroll = Scroll::default();
+                        }
+                        // A new authoritative frame always supersedes a preview.
+                        self.scroll_preview = None;
+                        self.preview_blocked = false;
                         self.pixels = Some(image);
                         self.direct = raw;
                         self.frames += 1;
@@ -1808,5 +1958,116 @@ mod tests {
         cursor.failed(8);
         assert_eq!(cursor.code, 0);
         assert_eq!(cursor.in_flight, None);
+    }
+
+    #[test]
+    fn scroll_metadata_defaults_and_rejects_malformed_values() {
+        assert_eq!(
+            parse_scroll(&json!({})),
+            Some(Scroll {
+                top_rows: 0,
+                bottom_rows: 0
+            })
+        );
+        assert_eq!(
+            parse_scroll(&json!({"scrollTopRows": 4, "scrollBottomRows": 6})),
+            Some(Scroll {
+                top_rows: 4,
+                bottom_rows: 6
+            })
+        );
+        for bad in [
+            json!({"scrollTopRows": -1}),
+            json!({"scrollBottomRows": 1.5}),
+            json!({"scrollTopRows": "4"}),
+            json!({"scrollTopRows": true}),
+            json!({"scrollBottomRows": u64::MAX}),
+        ] {
+            assert_eq!(parse_scroll(&bad), None, "metadata {bad}");
+        }
+    }
+
+    #[test]
+    fn frame_damage_requires_a_consecutive_raw_frame_and_valid_scroll_meta() {
+        let params = json!({"firstRow": 46, "rowCount": 8, "scrollRows": 8,
+            "scrollTopRows": 4, "scrollBottomRows": 6});
+        let expected = (
+            [46, 8, 8],
+            Scroll {
+                top_rows: 4,
+                bottom_rows: 6,
+            },
+        );
+        assert_eq!(frame_damage(&params, true, true, Some(1), Some(2)), Some(expected));
+        // First raw frame has no prior frame to continue.
+        assert_eq!(frame_damage(&params, true, true, None, Some(1)), None);
+        // A gap, a PNG frame or full-frame mode falls back to a full read.
+        assert_eq!(frame_damage(&params, true, true, Some(1), Some(3)), None);
+        assert_eq!(frame_damage(&params, true, false, Some(1), Some(2)), None);
+        assert_eq!(frame_damage(&params, false, true, Some(1), Some(2)), None);
+        // Missing stationary rows default to 0; malformed metadata rejects damage.
+        let plain = json!({"firstRow": 52, "rowCount": 8, "scrollRows": 8});
+        assert_eq!(
+            frame_damage(&plain, true, true, Some(1), Some(2)),
+            Some(([52, 8, 8], Scroll::default()))
+        );
+        let bad = json!({"firstRow": 52, "rowCount": 8, "scrollRows": 8,
+            "scrollTopRows": -2});
+        assert_eq!(frame_damage(&bad, true, true, Some(1), Some(2)), None);
+        let missing = json!({"firstRow": 52, "rowCount": 8});
+        assert_eq!(frame_damage(&missing, true, true, Some(1), Some(2)), None);
+    }
+
+    #[test]
+    fn scroll_preview_requires_the_current_base_frame_and_valid_motion() {
+        let params = json!({"baseFrameId": 7, "scrollRows": -8,
+            "scrollTopRows": 4, "scrollBottomRows": 6});
+        assert_eq!(
+            parse_preview(&params, 7, Some("surface"), true),
+            PreviewUpdate::Apply(ScrollPreview {
+                base_frame_id: 7,
+                scroll_rows: -8,
+                top_rows: 4,
+                bottom_rows: 6,
+            })
+        );
+        // Missing stationary rows default to 0.
+        let plain = json!({"baseFrameId": 7, "scrollRows": 8});
+        assert_eq!(
+            parse_preview(&plain, 7, Some("surface"), true),
+            PreviewUpdate::Apply(ScrollPreview {
+                base_frame_id: 7,
+                scroll_rows: 8,
+                top_rows: 0,
+                bottom_rows: 0,
+            })
+        );
+        // Stale base, forbidden state, zero motion, bad rows or wrong surface
+        // all clear instead of exposing a wrong offset.
+        assert_eq!(parse_preview(&params, 8, Some("surface"), true), PreviewUpdate::Clear);
+        assert_eq!(parse_preview(&params, 0, Some("surface"), true), PreviewUpdate::Clear);
+        assert_eq!(parse_preview(&params, 7, Some("surface"), false), PreviewUpdate::Clear);
+        let wrong_surface = json!({"baseFrameId": 7, "scrollRows": 8,
+            "bloodSurface": "other"});
+        assert_eq!(parse_preview(&wrong_surface, 7, Some("surface"), true), PreviewUpdate::Clear);
+        let matching_surface = json!({"baseFrameId": 7, "scrollRows": 8,
+            "bloodSurface": "surface"});
+        assert!(matches!(
+            parse_preview(&matching_surface, 7, Some("surface"), true),
+            PreviewUpdate::Apply(_)
+        ));
+        for bad in [
+            json!({"baseFrameId": 7, "scrollRows": 0}),
+            json!({"baseFrameId": 7}),
+            json!({"baseFrameId": 7, "scrollRows": 8, "scrollTopRows": -1}),
+            json!({"baseFrameId": 7, "scrollRows": 8, "scrollBottomRows": 1.5}),
+            json!({"scrollRows": 8}),
+        ] {
+            assert_eq!(
+                parse_preview(&bad, 7, Some("surface"), true),
+                PreviewUpdate::Clear,
+                "preview {bad}"
+            );
+        }
     }
 }

@@ -1,0 +1,653 @@
+diff --git a/packaging/windows/cdp_socket.c b/packaging/windows/cdp_socket.c
+index a06f4d3..4e68cf4 100644
+--- a/packaging/windows/cdp_socket.c
++++ b/packaging/windows/cdp_socket.c
+@@ -27,12 +27,16 @@
+ // Zero means the mapping failed; UINT64_MAX means identical pixels.
+ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+                           const unsigned char *pixels, uint64_t size,
+-                          unsigned w, unsigned h, int compare, int shift) {
++                          unsigned w, unsigned h, int compare, int shift,
++                          unsigned top, unsigned bottom) {
+     if (len != 32 || !w || !h || w > 4096 || h > 4096 ||
+         shift <= -(int)h || shift >= (int)h) return 0;
++    if (top > h || bottom > h || top + bottom > h) return 0;
+     const size_t stride = w * 4u;
+     const size_t total = stride * h;
+     const unsigned rows = shift < 0 ? (unsigned)-shift : (unsigned)shift;
++    const unsigned moving = h - top - bottom;
++    if (rows > moving) return 0;
+     if (size != (rows ? rows * stride : total)) return 0;
+     char name[64] = "Local\\BloodFrame-";
+     for (unsigned i = 0; i < 32; ++i) {
+@@ -49,12 +53,20 @@ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+         if (rows) {
+             // The mapping always holds a complete recovery frame. Only
+             // the exposed strip crossed the paint/transport boundary.
++            // Moving rows are [top, h-bottom); stationary bands stay put.
++            const unsigned hi = h - bottom;
+             if (shift > 0) {
+-                memmove(view, view + size, total - size);
+-                first = h - rows;
++                if (hi - top > rows) {
++                    memmove(view + top * stride, view + (top + rows) * stride, (size_t)(hi - top - rows) * stride);
++                }
++                first = hi - rows;
++                end = hi;
+             } else {
+-                memmove(view + size, view, total - size);
+-                end = rows;
++                if (hi - top > rows) {
++                    memmove(view + (top + rows) * stride, view + top * stride, (size_t)(hi - top - rows) * stride);
++                }
++                first = top;
++                end = top + rows;
+             }
+             memcpy(view + first * stride, pixels, size);
+         } else {
+diff --git a/pkg/app/cdp_cycle.blood b/pkg/app/cdp_cycle.blood
+index c1fa3fe..d1315e4 100644
+--- a/pkg/app/cdp_cycle.blood
++++ b/pkg/app/cdp_cycle.blood
+@@ -4,8 +4,8 @@
+ namespace app
+ 
+ priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
+-    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64 {
+-        if std.os.target() is .Windows { return Sys.win_frame(key, pixels, w, h, compare, shift) }
++    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32, top: u32, bottom: u32) -> u64 {
++        if std.os.target() is .Windows { return Sys.win_frame(key, pixels, w, h, compare, shift, top, bottom) }
+         0
+     }
+     fn send(bytes: [u8]) -> bool { write_full(bytes) }
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index 4af1447..0d3ab73 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -299,7 +299,7 @@ priv fn wire_writer(out: std.sync.Channel<Vec<u8>>) needs { Sys } {
+ /// The controller may send complete replies on the existing private wire.
+ /// No general syscall or file descriptor authority enters the page loop.
+ priv service Replies {
+-    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64;
++    fn frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32, top: u32, bottom: u32) -> u64;
+     fn send(bytes: [u8]) -> bool;
+     /// Take the commands that have come.
+     fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 3ad3054..5bbab3b 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -16,6 +16,15 @@ priv struct Cast {
+     scale: f32 = 0.0
+     origin_x: f32 = 0.0
+     origin_y: f32 = 0.0
++    /// Last published direct frame and its stationary rows.
++    raw_id: u64 = 0
++    frame_key: u64 = 0
++    frame_top: u32 = 0
++    frame_bottom: u32 = 0
++    /// A Blood.scrollPreview was emitted after the last authoritative frame.
++    preview_pending: bool = false
++    /// Bounded overscan strip cache for this cast's output geometry.
++    retained: web.Retained = web.Retained.new()
+     session: u32
+     jpeg: bool
+     quality: u32
+@@ -115,15 +124,78 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, R
+     now + gap
+ }
+ 
+-priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32) {
++priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32, top: u32, bottom: u32) {
+     c.casts[i].sent += 1
+     c.casts[i].waiting += 1
++    c.casts[i].raw_id = c.casts[i].sent
++    c.casts[i].frame_top = top
++    c.casts[i].frame_bottom = bottom
++    c.casts[i].preview_pending = false
+     let x: view Cast = c.casts[i]
+     let session = x.session
+-    let payload = "{\"bloodSurface\":${q(x.surface)},\"width\":${x.last_w},\"height\":${x.last_h},\"sessionId\":${x.sent},\"firstRow\":${rows >> 32},\"rowCount\":${rows & 0xffffffff},\"scrollRows\":$shift}"
++    let payload = "{\"bloodSurface\":${q(x.surface)},\"width\":${x.last_w},\"height\":${x.last_h},\"sessionId\":${x.sent},\"firstRow\":${rows >> 32},\"rowCount\":${rows & 0xffffffff},\"scrollRows\":$shift,\"scrollTopRows\":$top,\"scrollBottomRows\":$bottom}"
+     c.emit_to(session, "Blood.frame", payload)
+ }
+ 
++/// Tell a client with retained GPU rows where the current clean frame moved.
++/// This is only an early hint; the authoritative Blood.frame follows.
++priv fn send_preview(mut c: Cdp, i: u64, delta: i32, top: u32, bottom: u32) {
++    c.casts[i].preview_pending = true
++    let x: view Cast = c.casts[i]
++    let payload = "{\"baseFrameId\":${x.raw_id},\"scrollRows\":$delta,\"scrollTopRows\":$top,\"scrollBottomRows\":$bottom}"
++    c.emit_to(x.session, "Blood.scrollPreview", payload)
++}
++
++/// Convert CSS rows to device rows conservatively upward.
++priv fn css_rows(rows: i32, scale: f32) -> u32 {
++    if rows <= 0 { return 0 }
++    std.f32.ceil(rows.to_f32() * scale - 0.01).to_u32()
++}
++
++/// Warm the bounded overscan cache on the side the scroll is heading for.
++/// No paint happens when those rows are already cached.
++priv fn prefetch_rows(mut p: web.Page, mut c: Cdp, i: u64, y: f32, width: u32, height: u32,
++                      scale: f32, clip: base.Rect, top_rows: u32, bottom_rows: u32, scene: u64, shift: i32) needs { std.tasks.Tasks } {
++    if scene == 0 { return }
++    let t = y.round().to_i64()
++    // Keep overscan on the 8 pixel ordered-dither period so cached strips
++    // painted at another scroll origin keep the same dither phase.
++    let over = ((std.num.min(std.num.max(height / 2, 128), 1024) / 8) * 8).to_i64()
++    let start: i64 = 0
++    let count: u32 = 0
++    if shift >= 0 {
++        if bottom_rows != 0 { return }
++        let need = if shift > 0 { shift.to_i64() } else { 1 }
++        let next_start = t + height.to_i64() - bottom_rows.to_i64()
++        if c.casts[i].retained.covers(scene, width, height, scale, clip.x, next_start, need.to_u32()) { return }
++        let max_row = (p.host.view.tree.page.h * scale).ceil().to_i64()
++        let lo = std.num.max(t + height.to_i64(), next_start)
++        let hi = std.num.min(lo + over, max_row)
++        if hi <= lo { return }
++        start = lo
++        count = (hi - lo).to_u32()
++        if c.casts[i].retained.covers(scene, width, height, scale, clip.x, start, count) { return }
++    } else {
++        if top_rows != 0 { return }
++        let dithers = p.host.scroll_dithers()
++        let lo = std.num.max(t - over, if dithers { t % 8 } else { 0 })
++        if lo >= t { return }
++        start = lo
++        count = (t - lo).to_u32()
++        if c.casts[i].retained.covers(scene, width, height, scale, clip.x, start, count) { return }
++    }
++    if count == 0 { return }
++    let rect = base.Rect { x: clip.x, y: start.to_f32() / scale, w: clip.w, h: count.to_f32() / scale }
++    let shot = try screenshot(mut p, rect, false)
++    let raster.Bitmap { w, h, px } = match move shot {
++        .Ok(m) => move m
++        .Err(_) => return
++    }
++    if w == width && h == count && p.host.db.version == c.casts[i].fonts {
++        c.casts[i].retained.store(scene, width, height, scale, clip.x, start, count, move px)
++    }
++}
++
+ /// Publish independently of pixel damage: solid pages scroll without changing any pixels.
+ priv fn send_bars(mut c:Cdp, p:web.Page, i:u64) {
+     let size = p.host.view.size
+@@ -172,67 +244,194 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     if direct && c.casts[i].snap_scroll { y = y.round() }
+     let clip = base.Rect { x: p.host.view.scroll.x, y: if direct && c.casts[i].snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
+     let (width, height) = shot_size(clip, scale)
+-    if direct && c.casts[i].incremental && c.casts[i].every == 1 && scale >= 1.0 && scale <= 4.0 &&
+-       y >= 0.0 && y < 1048576.0 && width <= 4096 && height <= 4096 {
+-        let scene = p.host.scroll_scene()
+-        let delta = y - c.casts[i].origin_y
+-        let reuse = scene != 0 && scene == c.casts[i].scene && c.casts[i].loader == c.frames[0].loader &&
+-            p.host.view.style_pass == c.casts[i].style_pass && p.host.db.version == c.casts[i].fonts &&
+-            width == c.casts[i].last_w && height == c.casts[i].last_h &&
+-            scale == c.casts[i].scale && clip.x == c.casts[i].origin_x &&
+-            delta != 0.0 && delta == delta.round() && delta.abs() < height.to_f32() * 0.75
+-        c.casts[i].scene = scene
+-        c.casts[i].loader = c.frames[0].loader.clone()
+-        c.casts[i].style_pass = p.host.view.style_pass
+-        c.casts[i].fonts = p.host.db.version
+-        c.casts[i].scale = scale
+-        c.casts[i].origin_x = clip.x
+-        c.casts[i].origin_y = y
+-        if reuse {
+-            let first = if delta > 0.0 { height.to_f32() - delta } else { 0.0 }
+-            let strip = base.Rect { x: clip.x, y: (y + first) / scale, w: clip.w, h: delta.abs() / scale }
+-            if (try screenshot(mut p, strip, false)) is .Ok(bm) {
+-                if bm.w == width && bm.h == delta.abs().to_u32() && p.host.db.version == c.casts[i].fonts {
+-                    let rows = Replies.frame(c.casts[i].surface, bm.px, width, height, 0, delta.to_i32())
+-                    if rows != 0 {
+-                        p.host.o.scale = was
+-                        c.casts[i].marks = marks
+-                        publish_rows(mut c, i, rows, delta.to_i32())
+-                        return
+-                    }
++    let eligible = direct && c.casts[i].incremental && c.casts[i].every == 1 && scale >= 1.0 && scale <= 4.0 &&
++       y >= 0.0 && y < 1048576.0 && width <= 4096 && height <= 4096
++    let scene = if eligible { p.host.scroll_scene() } else { 0 }
++    let delta = y - c.casts[i].origin_y
++    let aligned = y == y.round()
++    let shift = delta.to_i32()
++    let stable = eligible && aligned && scene != 0 && scene == c.casts[i].scene &&
++        c.casts[i].loader == c.frames[0].loader &&
++        p.host.view.style_pass == c.casts[i].style_pass && p.host.db.version == c.casts[i].fonts &&
++        width == c.casts[i].last_w && height == c.casts[i].last_h &&
++        scale == c.casts[i].scale && clip.x == c.casts[i].origin_x &&
++        delta != 0.0 && delta == delta.round() && delta.abs() < height.to_f32() * 0.75
++    let top_rows: u32 = 0
++    let bottom_rows: u32 = 0
++    let can_reuse = stable
++    if can_reuse {
++        let css_delta = (delta / scale).round().to_i32()
++        let (bt, bb) = p.host.scroll_fixed_bands(css_delta)
++        if bt >= 0 && bb >= 0 {
++            let tr = css_rows(bt, scale)
++            let br = css_rows(bb, scale)
++            let distance = if shift > 0 { shift.to_u64() } else { (0 - shift).to_u64() }
++            let dither_ok = !p.host.scroll_dithers() ||
++                (shift % 8 == 0 && height % 8 == 0 && tr % 8 == 0 && br % 8 == 0)
++            // The previous authoritative frame must describe the same stationary bands.
++            let bands_match = c.casts[i].frame_key == scene &&
++                c.casts[i].frame_top == tr && c.casts[i].frame_bottom == br
++            if dither_ok && bands_match && tr.to_u64() + br.to_u64() < height.to_u64() && distance <= (height - tr - br).to_u64() {
++                top_rows = tr
++                bottom_rows = br
++            } else { can_reuse = false }
++        } else { can_reuse = false }
++    }
++    // Capture the previous authoritative state before updating it. A full
++    // frame must rebuild the client's base when any display input changed,
++    // even if the new pixels happen to equal the old shared mapping.
++    let prior_scene = c.casts[i].scene
++    let prior_frame_key = c.casts[i].frame_key
++    let prior_preview = c.casts[i].preview_pending
++    let prior_top = c.casts[i].frame_top
++    let prior_bottom = c.casts[i].frame_bottom
++    let prior_loader = c.casts[i].loader != c.frames[0].loader
++    let prior_style = p.host.view.style_pass != c.casts[i].style_pass
++    let prior_fonts = p.host.db.version != c.casts[i].fonts
++    let prior_geometry = width != c.casts[i].last_w || height != c.casts[i].last_h ||
++        scale != c.casts[i].scale || clip.x != c.casts[i].origin_x
++    c.casts[i].scene = scene
++    c.casts[i].loader = c.frames[0].loader.clone()
++    c.casts[i].style_pass = p.host.view.style_pass
++    c.casts[i].fonts = p.host.db.version
++    c.casts[i].scale = scale
++    c.casts[i].origin_x = clip.x
++    c.casts[i].origin_y = y
++    if can_reuse {
++        let t = y.round().to_i64()
++        let count = if shift > 0 { shift.to_u32() } else { (0 - shift).to_u32() }
++        let first = if shift > 0 { height - bottom_rows - count } else { top_rows }
++        let abs_start = t + first.to_i64()
++        let abs_end = abs_start + count.to_i64()
++        let strip_pure = abs_end <= t ||
++            abs_start >= t + height.to_i64() ||
++            (abs_start >= t + top_rows.to_i64() && abs_end <= t + height.to_i64() - bottom_rows.to_i64())
++        // A clean frame can move on the GPU before the exposed strip is ready.
++        if c.casts[i].raw_id != 0 && c.casts[i].waiting == 0 && c.casts[i].raw_id == c.casts[i].sent &&
++           c.casts[i].frame_key == scene && c.casts[i].frame_top == top_rows && c.casts[i].frame_bottom == bottom_rows {
++            send_preview(mut c, i, shift, top_rows, bottom_rows)
++        }
++        let pixels: Vec<u8> = []
++        let have = false
++        let fresh = false
++        if c.casts[i].retained.copy_rows(scene, width, height, scale, clip.x, abs_start, count) is .Some(cached) {
++            pixels = cached
++            have = true
++        } else {
++            let strip = base.Rect { x: clip.x, y: abs_start.to_f32() / scale, w: clip.w, h: count.to_f32() / scale }
++            let shot = try screenshot(mut p, strip, false)
++            let raster.Bitmap { w, h, px } = match move shot {
++                .Ok(m) => move m
++                .Err(_) => raster.Bitmap { w: 0, h: 0, px: [] }
++            }
++            if w == width && h == count && p.host.db.version == c.casts[i].fonts {
++                pixels = px
++                have = true
++                fresh = true
++            }
++        }
++        if have {
++            let rows = Replies.frame(c.casts[i].surface, pixels, width, height, 0, shift, top_rows, bottom_rows)
++            if rows != 0 {
++                if fresh && strip_pure {
++                    c.casts[i].retained.store(scene, width, height, scale, clip.x, abs_start, count, move pixels)
+                 }
++                c.casts[i].marks = marks
++                c.casts[i].frame_key = scene
++                publish_rows(mut c, i, rows, shift, top_rows, bottom_rows)
++                prefetch_rows(mut p, mut c, i, y, width, height, scale, clip, top_rows, bottom_rows, scene, shift)
++                p.host.o.scale = was
++                return
+             }
+         }
+-    } else { c.casts[i].scene = 0 }
++        c.casts[i].scene = 0
++        c.casts[i].frame_key = 0
++    }
+     let shot = try screenshot(mut p, clip, false)
+-    p.host.o.scale = was
+     c.casts[i].at = std.perf.now_ns()
+     c.casts[i].marks = marks
+-    let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => { c.casts[i].scene = 0; return } }
++    let raster.Bitmap { w, h, px } = match move shot {
++        .Ok(m) => move m
++        .Err(_) => {
++            c.casts[i].scene = 0
++            c.casts[i].frame_key = 0
++            c.casts[i].raw_id = 0
++            c.casts[i].retained.clear()
++            p.host.o.scale = was
++            return
++        }
++    }
+     let same = c.casts[i].every == 1 && w == c.casts[i].last_w && h == c.casts[i].last_h
+     // A one-frame surface already holds the previous pixels. Avoid hashing
+     // the entire raster for each resize, animation or scroll.
+     if !direct || c.casts[i].every != 1 {
+         let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+-        if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
++        if c.casts[i].sent > 0 && hash == c.casts[i].hash {
++            p.host.o.scale = was
++            return
++        }
+         c.casts[i].hash = hash
+         c.casts[i].seen += 1
+-        if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
++        if (c.casts[i].seen - 1) % c.casts[i].every != 0 {
++            p.host.o.scale = was
++            return
++        }
++    }
++    let full_top: u32 = 0
++    let full_bottom: u32 = 0
++    let full_bands_ok = false
++    if eligible && aligned && scene != 0 {
++        let probe = if p.host.view.scroll.y >= 1.0 { -1 } else { 1 }
++        let (bt, bb) = p.host.scroll_fixed_bands(probe)
++        if bt >= 0 && bb >= 0 {
++            let tr = css_rows(bt, scale)
++            let br = css_rows(bb, scale)
++            if tr.to_u64() + br.to_u64() < h.to_u64() {
++                full_top = tr
++                full_bottom = br
++                full_bands_ok = true
++            }
++        }
++    }
++    let scene_now = if eligible && scene != 0 { scene } else { 0 }
++    // Any prior scene/loader/style/font/geometry/band change or outstanding
++    // preview must discard old GPU overscan: send a complete authoritative base
++    // instead of patching only changed rows.
++    let invalidated = prior_preview || prior_scene != scene_now || prior_frame_key != scene_now ||
++        prior_loader || prior_style || prior_fonts || prior_geometry ||
++        prior_top != full_top || prior_bottom != full_bottom
++    let compare: i32 = if same && !invalidated { 1 } else { 0 }
++    let rows = if direct { Replies.frame(c.casts[i].surface, px, w, h, compare, 0, 0, 0) } else { 0 }
++    if rows == std.u64.MAX {
++        // Identical to the previous valid frame: compare=1 was only requested
++        // when nothing was invalidated, so keep the cache and state intact.
++        p.host.o.scale = was
++        return
+     }
+-    let rows = if direct { Replies.frame(c.casts[i].surface, px, w, h, if same { 1 } else { 0 }, 0) } else { 0 }
+-    if rows == std.u64.MAX { return }
+     c.casts[i].last_w = if rows != 0 { w } else { 0 }
+     c.casts[i].last_h = if rows != 0 { h } else { 0 }
+     if rows != 0 {
+-        publish_rows(mut c, i, rows, 0)
++        c.casts[i].retained.clear()
++        c.casts[i].frame_key = scene_now
++        publish_rows(mut c, i, rows, 0, full_top, full_bottom)
++        let dither_ok = !p.host.scroll_dithers() ||
++            (shift % 8 == 0 && height % 8 == 0 && full_top % 8 == 0 && full_bottom % 8 == 0)
++        if eligible && aligned && scene != 0 && full_bands_ok && dither_ok {
++            prefetch_rows(mut p, mut c, i, y, w, h, scale, clip, full_top, full_bottom, scene, shift)
++        }
++        p.host.o.scale = was
+         return
+     }
++    c.casts[i].raw_id = 0
++    c.casts[i].frame_key = 0
++    c.casts[i].retained.clear()
+     let img = image.Image { w, h, pixels: move px }
+-    let bytes = try { if c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => return }
++    let bytes = try { if c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => { p.host.o.scale = was; return } }
+     c.casts[i].sent += 1
+     c.casts[i].waiting += 1
+     let session = c.casts[i].session
+     let at = p.host.io.now_ms() / 1000.0
+     let meta = "{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":${num(size.w.to_f64())},\"deviceHeight\":${num(size.h.to_f64())},\"scrollOffsetX\":${num(clip.x.to_f64())},\"scrollOffsetY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
+     c.emit_to(session, "Page.screencastFrame", "{\"data\":\"${std.enc.base64_str(bytes, .Standard)}\",\"metadata\":$meta,\"sessionId\":${c.casts[i].sent}}")
++    p.host.o.scale = was
+ }
+diff --git a/pkg/app/worker.blood b/pkg/app/worker.blood
+index f521f5e..dfcc98f 100644
+--- a/pkg/app/worker.blood
++++ b/pkg/app/worker.blood
+@@ -10,7 +10,7 @@ pub const WORKER_ARG: str = "__worker"
+ /// descriptor numbers.
+ pub shareable extern service Sys {
+     @target(os: "windows")
+-    fn win_frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32) -> u64 = "bb_frame";
++    fn win_frame(key: [u8], pixels: [u8], w: u32, h: u32, compare: i32, shift: i32, top: u32, bottom: u32) -> u64 = "bb_frame";
+     @target(os: "windows")
+     fn win_spawn(port: i32) -> i32 = "bb_spawn";
+     @target(os: "windows")
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index 1605b28..ef63287 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -125,11 +125,226 @@ pub fn Host.ensure_style(mut h: Host) {
+ }
+ 
+ /// A selection, mutable picture or animation can change without a DOM edit.
++/// Stationary fixed/sticky rows are certified separately by
++/// `Host.scroll_fixed_bands` (patch 0009).
+ pub fn Host.scroll_scene(h: Host) -> u64 {
+     if h.view.layout_dirty || h.view.sheets_dirty || h.view.selected_range.is_some() ||
+        h.dom.selection.range.is_some() || !h.cssom.anims.is_empty() || !h.pictures.items.is_empty() ||
+        !h.view.frames.is_empty() { return 0 }
+-    paint.scroll_scene(h.view.tree, h.doc, h.view.styles)
++    retained_scene(h)
++}
++
++/// Whether any painted style uses a gradient. Gradients are ordered-dithered
++/// relative to the paint surface, so reusing rows across a scroll needs the
++/// displacement and every strip origin aligned to the 8 pixel dither period.
++pub fn Host.scroll_dithers(h: Host) -> bool {
++    for s in h.view.styles.pool {
++        for layer in s.bg_layers {
++            if !(layer.image is .None | .Url(_)) { return true }
++        }
++    }
++    false
++}
++
++/// Fingerprint of stationary content that can be translated vertically.
++/// Gradients and shadows are box-local and therefore safe to translate when
++/// no `background-attachment: fixed`, transform, filter, mask, blend, clip
++/// or animation is involved. Fixed/sticky content is handled separately by
++/// `Host.scroll_fixed_bands`, which certifies stationary viewport rows.
++priv fn retained_scene(h: Host) -> u64 {
++    let tree: view layout.Tree = h.view.tree
++    let doc: view dom.Document = h.doc
++    let styles: view css.Styles = h.view.styles
++    if doc.version == 0 || styles.motion != 0 || styles.pool.is_empty() { return 0 }
++    for s in styles.pool {
++        if !s.backdrop_filters.is_empty() || s.isolate || s.opacity < 1.0 || s.transform.len() > 0 ||
++           s.filters.len() > 0 || s.blend != 0 || !s.clip_path.is_empty() { return 0 }
++        for layer in s.mask_layers { if !(layer.image is .None) { return 0 } }
++        for layer in s.bg_layers {
++            if layer.image is .None { continue }
++            if layer.fixed { return 0 }
++            if layer.image is .Url(_) { return 0 }
++        }
++    }
++    for t in styles.texts {
++        if t.list_image is .Url(_) { return 0 }
++    }
++    for n in doc.nodes {
++        let a = n.name
++        if a == base.atom.CANVAS || a == base.atom.IFRAME || a == base.atom.VIDEO ||
++           a == base.atom.IMG || a == base.atom.SVG || a == base.atom.OBJECT || a == base.atom.EMBED ||
++           a == base.atom.INPUT || a == base.atom.TEXTAREA || a == base.atom.SELECT { return 0 }
++    }
++    let hsh: u64 = 0x9E37_79B9_7F4A_7C15
++    hsh = (hsh ^ doc.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ doc.root.ix.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.local_edits.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.pool.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.texts.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.resolved.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.boxes.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.lines.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.frags.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.viewport.w.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.viewport.h.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.page.w.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.page.h.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.awake.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ if tree.all_awake { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.resumed.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.republished.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.resumed_boxes.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ tree.pins.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.db.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.o.scale.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.view.scroll.x.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.bar_width.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.bar_thin.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ if h.bar_overlay { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    let pinned: Set<u32> = Set.new()
++    for pin in tree.pins { pinned.insert(pin.box) }
++    for i in 0..tree.boxes.len() {
++        let bx: view layout.LBox = tree.boxes[i]
++        hsh = (hsh ^ bx.origin.to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        // Pinned boxes are positioned relative to the viewport; their movement
++        // is accounted for by scroll_fixed_bands, not by invalidating content.
++        if !pinned.contains(i.to_u32()) {
++            hsh = (hsh ^ bx.x.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++            hsh = (hsh ^ bx.y.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        }
++        hsh = (hsh ^ bx.w.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        hsh = (hsh ^ bx.h.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        if bx.scroll_x != 0.0 || bx.scroll_y != 0.0 {
++            hsh = (hsh ^ i).wrapping_mul(0x94D0_49BB_1331_11EB)
++            hsh = (hsh ^ bx.scroll_x.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++            hsh = (hsh ^ bx.scroll_y.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        }
++    }
++    for pin in tree.pins {
++        hsh = (hsh ^ pin.box.to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        hsh = (hsh ^ pin.x.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        hsh = (hsh ^ pin.y.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        hsh = (hsh ^ pin.inset.t.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++        hsh = (hsh ^ pin.inset.b.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
++    }
++    if hsh == 0 { 1 } else { hsh }
++}
++
++/// A bounded strip cache of already painted scrolling content, in absolute
++/// device rows for one scene and output geometry.
++pub struct Retained {
++    pub key: u64 = 0
++    pub width: u32 = 0
++    pub height: u32 = 0
++    pub scale: f32 = 0.0
++    pub clip_x: f32 = 0.0
++    pub base: i64 = 0
++    pub rows: u32 = 0
++    pub px: Vec<u8> = []
++}
++
++pub fn Retained.new() -> Retained { Retained {} }
++
++pub fn Retained.clear(mut r: Retained) {
++    r.key = 0
++    r.width = 0
++    r.height = 0
++    r.scale = 0.0
++    r.clip_x = 0.0
++    r.base = 0
++    r.rows = 0
++    r.px = []
++}
++
++/// Hard byte budget for one retained strip cache.
++pub const RETAINED_MAX_BYTES: u64 = 32_000_000
++
++pub fn Retained.covers(r: Retained, key: u64, width: u32, height: u32, scale: f32, clip_x: f32, start: i64, rows: u32) -> bool {
++    if rows == 0 { return true }
++    if key == 0 || r.rows == 0 || r.key != key || r.width != width || r.height != height ||
++       r.scale != scale || r.clip_x != clip_x { return false }
++    let end = start + rows.to_i64()
++    start >= r.base && end <= r.base + r.rows.to_i64()
++}
++
++pub fn Retained.copy_rows(r: Retained, key: u64, width: u32, height: u32, scale: f32, clip_x: f32, start: i64, rows: u32) -> Option<Vec<u8>> {
++    if rows == 0 { return .Some([]) }
++    if !r.covers(key, width, height, scale, clip_x, start, rows) { return .None }
++    let stride = width.to_u64() * 4u64
++    let from = (start - r.base).to_u64() * stride
++    let to = from + rows.to_u64() * stride
++    if to > r.px.len() { return .None }
++    .Some(r.px.slice(from, to))
++}
++
++/// Maximum cached rows for this output, never exceeding the byte budget.
++priv fn retained_cap(height: u32, width: u32) -> u32 {
++    let stride = if width == 0 { 1u64 } else { width.to_u64() * 4u64 }
++    let by_bytes = (RETAINED_MAX_BYTES / stride).to_u32()
++    let by_view = height * 3u32
++    std.num.min(by_bytes, by_view)
++}
++
++pub fn Retained.store(mut r: Retained, key: u64, width: u32, height: u32, scale: f32, clip_x: f32, start: i64, rows: u32, move px: Vec<u8>) {
++    if rows == 0 || key == 0 { return }
++    let stride = width.to_u64() * 4u64
++    if px.len() != rows.to_u64() * stride { return }
++    let matched = r.key == key && r.width == width && r.height == height && r.scale == scale && r.clip_x == clip_x
++    if !matched { r.clear() }
++    let cap = retained_cap(height, width)
++    // Never keep an entry that alone exceeds the hard byte budget.
++    if cap == 0 || rows > cap { return }
++    if !matched || r.rows == 0 {
++        r.key = key
++        r.width = width
++        r.height = height
++        r.scale = scale
++        r.clip_x = clip_x
++        r.base = start
++        r.rows = rows
++        r.px = move px
++        return
++    }
++    let old_base = r.base
++    let old_end = old_base + r.rows.to_i64()
++    let new_end = start + rows.to_i64()
++    if start > old_end || new_end < old_base {
++        r.base = start
++        r.rows = rows
++        r.px = move px
++        return
++    }
++    let lo = std.num.min(old_base, start)
++    let hi = std.num.max(old_end, new_end)
++    if (hi - lo).to_u64() > cap.to_u64() {
++        r.base = start
++        r.rows = rows
++        r.px = move px
++        return
++    }
++    let out: Vec<u8> = Vec.with_capacity((hi - lo).to_u64() * stride)
++    if old_base <= start {
++        let keep = std.num.min(old_end, start) - old_base
++        if keep > 0 { out.append_copy(r.px.slice(0, keep.to_u64() * stride)) }
++        out.append_copy(px)
++        if new_end < old_end {
++            let skip = (new_end - old_base).to_u64() * stride
++            out.append_copy(r.px.slice(skip, r.px.len()))
++        }
++    } else {
++        let keep = std.num.min(new_end, old_base) - start
++        if keep > 0 { out.append_copy(px.slice(0, keep.to_u64() * stride)) }
++        out.append_copy(r.px)
++        if new_end > old_end {
++            let skip = (old_end - start).to_u64() * stride
++            out.append_copy(px.slice(skip, px.len()))
++        }
++    }
++    r.base = lo
++    r.rows = (hi - lo).to_u32()
++    r.px = move out
+ }
+ 
+ /// Bring `h.view.tree` up to date, styles first.
