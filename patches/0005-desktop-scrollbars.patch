@@ -1,0 +1,352 @@
+diff --git a/pkg/app/cdp_commands.blood b/pkg/app/cdp_commands.blood
+index 3b19bf1..ac6faba 100644
+--- a/pkg/app/cdp_commands.blood
++++ b/pkg/app/cdp_commands.blood
+@@ -18,6 +18,13 @@ priv fn page_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method:
+     }
+     match domain {
+         "Blood" => match method {
++            "Blood.scrollTo" => {
++                p.host.enter(p.top)
++                if p.host.bar_width > 0.0 && j_str(v,"loader") == c.frames[0].loader {
++                    p.host.drag_scroll(j_num(v,"node",0.0).to_u32(),j_bool(v,"vertical",true),j_num(v,"offset",0.0).to_f32())
++                }
++                .Some("{}")
++            }
+             "Blood.begin" | "Blood.evaluate" | "Blood.drain" | "Blood.end" => observation_command(mut c, mut p, session, method, v)?
+             _ => fail unknown(method)
+         }
+diff --git a/pkg/app/cdp_emulation.blood b/pkg/app/cdp_emulation.blood
+index 78388d1..e00b6cf 100644
+--- a/pkg/app/cdp_emulation.blood
++++ b/pkg/app/cdp_emulation.blood
+@@ -17,6 +17,15 @@ priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str
+             set_desktop(mut c, mut p, screen)
+             let turn = j_at(v, "screenOrientation")
+             let phone = j_bool(v, "mobile", false)
++            let normal = std.f64.clamp(j_num(v,"bloodScrollbarWidth",0.0),0.0,64.0).to_f32()
++            let thin = std.f64.clamp(j_num(v,"bloodScrollbarThin",0.0),0.0,64.0).to_f32()
++            let overlay = j_bool(v,"bloodOverlay",false)
++            if normal != p.host.bar_width || thin != p.host.bar_thin || overlay != p.host.bar_overlay {
++                p.host.bar_width = normal
++                p.host.bar_thin = thin
++                p.host.bar_overlay = overlay
++                p.host.view.layout_dirty = true
++            }
+             if phone != p.host.tools.mobile { p.host.tools.mobile = phone; p.host.view.phone = .None; p.host.view.phone_dirty = true; p.host.o.width = 0.0 }
+             let old = p.host.tools.orientation_angle
+             p.host.tools.orientation = match j_str(turn, "type") {
+@@ -31,6 +40,7 @@ priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str
+             resize(mut c, mut p, if w == 0.0 { c.config.width.to_f32() } else { w.to_f32() }, if h == 0.0 { c.config.height.to_f32() } else { h.to_f32() }, if k <= 0.0 { 1.0 } else { k.to_f32() })
+         }
+         "Emulation.clearDeviceMetricsOverride" => {
++            if p.host.bar_width != 0.0 { p.host.bar_width = 0.0; p.host.view.layout_dirty = true }
+             if c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
+             c.override_screen = false
+             c.override_size = false
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 31e0ac3..b441d11 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -2,6 +2,8 @@
+ namespace app
+ 
+ priv struct Cast {
++    bars: bool = false
++    last_bars: str = ""
+     surface: str = ""
+     last_w: u32 = 0
+     last_h: u32 = 0
+@@ -48,6 +50,7 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
+             let surface = if std.os.target() is .Windows && format == "png" { j_str(v, "bloodSurface") } else { "" }
+             c.casts.push(Cast {
+                 surface: move surface
++                bars: j_bool(v,"bloodScrollbars",false)
+                 incremental: j_bool(v, "bloodIncremental", false)
+                 snap_scroll: j_bool(v, "bloodSnapScroll", false)
+                 session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+@@ -72,6 +75,7 @@ priv fn page_marks(mut p: web.Page) -> u64 {
+         h.push_u32_le(p.host.view.style_pass.to_u32())
+         h.push_u32_le(p.host.view.scroll.x.to_bits())
+         h.push_u32_le(p.host.view.scroll.y.to_bits())
++        if p.host.bar_width > 0.0 { h.push_u64_le(p.host.cssom.moves.to_u64()) }
+         h.push_u32_le(p.host.view.size.w.to_bits())
+         h.push_u32_le(p.host.view.size.h.to_bits())
+         h.push_u32_le(p.host.view.images.len().to_u32())
+@@ -115,12 +119,41 @@ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32) {
+     c.emit_to(session, "Blood.frame", payload)
+ }
+ 
++/// Publish independently of pixel damage: solid pages scroll without changing any pixels.
++priv fn send_bars(mut c:Cdp, p:web.Page, i:u64) {
++    let size = p.host.view.size
++    let out = "{\"loader\":${q(c.frames[0].loader)},\"bars\":["
++    let count:u32 = 0
++    for box in p.host.view.scroll_boxes {
++        let .Some(b) = p.host.scroll_bar(box) else { continue }
++        let r = b.rect
++        if r.w <= 0.0 || r.h <= 0.0 || r.right() <= 0.0 || r.bottom() <= 0.0 || r.x >= size.w || r.y >= size.h { continue }
++        if count > 0 { out.push(",") }
++        let s = b.style
++        out.push("{\"node\":${b.node},\"back\":${b.back},\"dark\":${s.dark},\"thin\":${s.thin},\"colors\":${s.colors},\"thumb\":${s.thumb},\"track\":${s.track},\"metrics\":[")
++        for v in [r.x,r.y,r.w,r.h,b.whole.w,b.whole.h,b.port.w,b.port.h,b.pos.x,b.pos.y,s.width] {
++            out.push(num(v.to_f64()))
++            out.push(",")
++        }
++        out.push(num(s.height.to_f64()))
++        out.push("]}")
++        count += 1
++        if count >= 64 { break }
++    }
++    out.push("]}")
++    if out == c.casts[i].last_bars { return }
++    c.casts[i].last_bars = out.clone()
++    let session = c.casts[i].session
++    c.emit_to(session,"Blood.scrollbars",out)
++}
++
+ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks, Replies } {
+     // A turn may have changed the DOM without reading geometry. The
+     // renderer consumes an existing layout; don't paint the last one and
+     // then mark the new version as seen.
+     p.host.enter(p.top)
+     p.host.ensure_layout()
++    if c.casts[i].bars { send_bars(mut c,p,i) }
+     let (size, zoom) = p.host.shown_size()
+     let was = p.host.o.scale
+     let fit = zoom.to_f64()
+diff --git a/pkg/css/gutter.blood b/pkg/css/gutter.blood
+index aca57b8..ce4486a 100644
+--- a/pkg/css/gutter.blood
++++ b/pkg/css/gutter.blood
+@@ -1,5 +1,45 @@
+ namespace css
+ 
++/// Desktop chrome consumes computed styles, never page-supplied script.
++pub struct BarStyle {
++    pub width: f32 = 0.0
++    pub height: f32 = 0.0
++    pub dark: bool = false
++    pub thin: bool = false
++    pub colors: bool = false
++    pub thumb: u32 = 0
++    pub track: u32 = 0
++}
++
++priv fn bar_color(c: base.Color) -> u32 {
++    (c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
++}
++
++pub fn Styles.bar_style(s: Styles, node: base.NodeId, normal: f32, thin: f32, port: base.Size) -> BarStyle {
++    let id = style_id(s,node,.None)
++    if id >= s.resolved.len() || id >= s.pool.len() { return BarStyle {} }
++    let props = s.resolved[id].props
++    let mode = kw.AUTO
++    if read_field(props, prop.SCROLLBAR_WIDTH) is .Some(m) { mode = key(m) }
++    if mode == kw.NONE { return BarStyle {} }
++    let text: view TextStyle = s.texts[s.pool[id].text]
++    let width = if mode == kw.THIN { thin } else { normal }
++    let b = BarStyle { width, height:width, dark:text.dark, thin:mode == kw.THIN }
++    if read_field(props, prop.SCROLLBAR_COLOR) is .Some(v) && v is .Seq(xs) && xs.len() == 2 {
++        let ctx = ColorCtx { dark:text.dark, cur:Paint { c:text.color } }
++        b.colors = true
++        b.thumb = bar_color(resolve_color(xs[0],ctx).c)
++        b.track = bar_color(resolve_color(xs[1],ctx).c)
++    }
++    let bar = style_id(s,node,.Scrollbar)
++    if mode == kw.AUTO && !b.colors && bar < s.pool.len() {
++        if s.pool[bar].display is .None { return BarStyle {} }
++        if s.pool[bar].width is .Len(w) { b.width = std.num.clamp(s.resolve(w,port.w).round(),0.0,port.w) }
++        if s.pool[bar].height is .Len(h) { b.height = std.num.clamp(s.resolve(h,port.h).round(),0.0,port.h) }
++    }
++    b
++}
++
+ /// Headless Chrome hides the track but a stable gutter still narrows
+ /// the initial containing block. Standard widths beat WebKit styling.
+ pub fn Styles.viewport_gutter(s: Styles, root: base.NodeId, width: f32) -> (f32,f32) {
+diff --git a/pkg/engine/web/geom_boxes.blood b/pkg/engine/web/geom_boxes.blood
+index 7402c7e..f7e9f56 100644
+--- a/pkg/engine/web/geom_boxes.blood
++++ b/pkg/engine/web/geom_boxes.blood
+@@ -387,6 +387,7 @@ pub fn Document_scrolling_element(mut rt: js.Runtime, this: base.NodeId) -> base
+ priv fn has_padding_box(h: Host, b: u32) -> bool { b != layout.NONE && !(h.view.tree.boxes[b].kind is .Inline | .Text | .Break) }
+ pub fn Element_client_width(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+     let viewport = this == scrolling_element(rt.host)
++    if viewport && rt.host.bar_width > 0.0 { rt.host.ensure_layout(); return whole(rt.host.port_size().w) }
+     if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.w) }
+     let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
+     if viewport { return whole(rt.host.view.size.w) }
+@@ -396,6 +397,7 @@ pub fn Element_client_width(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+ }
+ pub fn Element_client_height(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+     let viewport = this == scrolling_element(rt.host)
++    if viewport && rt.host.bar_width > 0.0 { rt.host.ensure_layout(); return whole(rt.host.port_size().h) }
+     if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.h) }
+     let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
+     if viewport { return whole(rt.host.view.size.h) }
+diff --git a/pkg/engine/web/geom_scroll.blood b/pkg/engine/web/geom_scroll.blood
+index f9908a1..d49d6cb 100644
+--- a/pkg/engine/web/geom_scroll.blood
++++ b/pkg/engine/web/geom_scroll.blood
+@@ -30,7 +30,7 @@ priv fn viewport_takes(h: Host, n: base.NodeId) -> bool {
+ priv fn size_of(h: Host, s: Scroller) -> (base.Size, base.Size) {
+     match s {
+         .Viewport => {
+-            let port = h.view.size
++            let port = if h.bar_width > 0.0 && h.view.parent == NO_SLOT { h.view.tree.viewport } else { h.view.size }
+             let width = std.f32.max(h.view.tree.page.w, port.w)
+             // The output page includes any stable viewport gutter. The
+             // scrollable area and its port both exclude that space.
+@@ -63,6 +63,54 @@ priv fn within_range(h: Host, s: Scroller, to: base.Point) -> base.Point {
+         y: if back & 2 != 0 { std.num.clamp(to.y, 0.0 - my, 0.0) } else { std.num.clamp(to.y, 0.0, my) }
+     }
+ }
++pub fn Host.port_size(h: Host) -> base.Size { size_of(h,.Viewport).1 }
++
++pub struct ScrollBar {
++    pub node: u32
++    pub rect: base.Rect
++    pub whole: base.Size
++    pub port: base.Size
++    pub pos: base.Point
++    pub back: u8
++    pub style: css.BarStyle
++}
++
++priv fn visible_bar(axis:css.Overflow, extent:f32, port:f32) -> bool {
++    axis is .Scroll || (!(axis is .Hidden | .Clip) && extent.round() > port.round())
++}
++
++pub fn Host.scroll_bar(h: Host, box: u32) -> Option<ScrollBar> {
++    if box >= h.view.tree.boxes.len() { return .None }
++    let x: view layout.LBox = h.view.tree.boxes[box]
++    let n = if box == 0 { root_element(h.doc) } else { x.node }
++    if n.is_none() || box != 0 && !scroll_container(h,n) { return .None }
++    let s = if box == 0 { Scroller.Viewport } else { Scroller.Box(n) }
++    let (whole,port) = size_of(h,s)
++    let (ox,oy) = if box == 0 { viewport_axes(h) } else {
++        (h.view.styles.pool[x.style].overflow_x,h.view.styles.pool[x.style].overflow_y)
++    }
++    let style = h.view.styles.bar_style(n,h.bar_width,h.bar_thin,port)
++    if !visible_bar(oy,whole.h,port.h) { style.width = 0.0 }
++    if !visible_bar(ox,whole.w,port.w) { style.height = 0.0 }
++    if style.width <= 0.0 && style.height <= 0.0 { return .None }
++    let r = base.Rect { x:0.0,y:0.0,w:h.view.size.w,h:h.view.size.h }
++    if box != 0 {
++        let a = map_bounds(box_matrix(h,box,layout.NONE),own_rect(h,box))
++        r = base.Rect { x:a.x+x.border.l,y:a.y+x.border.t,w:a.w-x.border.l-x.border.r,h:a.h-x.border.t-x.border.b }
++    }
++    .Some(ScrollBar { node:if box == 0 { 0 } else { n.ix }, rect:r, whole,port,pos:scroll_offset(h,s),back:x.scroll_back,style })
++}
++
++pub fn Host.drag_scroll(mut h: Host, node:u32, vertical:bool, value:f32) {
++    h.ensure_layout()
++    let n = base.NodeId { ix:node }
++    if node != 0 && (node >= h.doc.nodes.len() || !scroll_container(h,n)) { return }
++    let s = if node == 0 { Scroller.Viewport } else { Scroller.Box(n) }
++    let pos = scroll_offset(h,s)
++    if vertical { pos.y = value } else { pos.x = value }
++    let _ = scroll_to(mut h,s,pos)
++}
++
+ pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {
+     match s {
+         .Viewport => h.view.scroll
+diff --git a/pkg/engine/web/host.blood b/pkg/engine/web/host.blood
+index aef1a5c..409c918 100644
+--- a/pkg/engine/web/host.blood
++++ b/pkg/engine/web/host.blood
+@@ -152,6 +152,7 @@ pub const MAX_FRAMES: u32 = 256
+ 
+ /// Everything about one document except the tree itself.
+ pub struct View {
++    pub scroll_boxes: Vec<u32> = []
+     pub phase: Phase = .Empty
+     /// The viewport of a phone: geom_phone.blood.
+     pub phone: Option<Phone> = .None
+@@ -441,6 +442,9 @@ pub linear struct Host {
+     pub gl_pool: Option<webgl.Pool> = .None
+     pub view: View
+     pub o: PageOptions
++    pub bar_width: f32 = 0.0
++    pub bar_thin: f32 = 0.0
++    pub bar_overlay: bool = false
+     /// Index of the document now in `doc` and `view`: 0 is the page itself, others are frames.
+     pub at: u32
+     /// Every other document, by index. The entry at `at` holds nothing of use.
+diff --git a/pkg/engine/web/input_mouse.blood b/pkg/engine/web/input_mouse.blood
+index 088df9c..d1a4391 100644
+--- a/pkg/engine/web/input_mouse.blood
++++ b/pkg/engine/web/input_mouse.blood
+@@ -262,6 +262,14 @@ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
+         }
+         at = h.doc.at(at).parent
+     }
++    let (ox,oy) = viewport_axes(h)
++    let pos = h.view.scroll
++    let x = if ox is .Hidden | .Clip { pos.x } else { pos.x + delta.x }
++    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + delta.y }
++    scroll_to(mut h, .Viewport, base.Point { x, y })
++}
++
++priv fn viewport_axes(h: Host) -> (css.Overflow,css.Overflow) {
+     // The viewport takes both overflow axes from one source. Borrow body
+     // only when the root has visible overflow on both axes; otherwise the
+     // root's computed pair (including visible normalized beside clip/hidden)
+@@ -275,10 +283,7 @@ priv fn wheel_scroll(mut h: Host, n: base.NodeId, delta: base.Point) -> bool {
+     let take_body = rx is .Visible && ry is .Visible && body_style != css.NO_STYLE
+     let ox = if take_body { h.view.styles.pool[body_style].overflow_x } else { rx }
+     let oy = if take_body { h.view.styles.pool[body_style].overflow_y } else { ry }
+-    let pos = h.view.scroll
+-    let x = if ox is .Hidden | .Clip { pos.x } else { pos.x + delta.x }
+-    let y = if oy is .Hidden | .Clip { pos.y } else { pos.y + delta.y }
+-    scroll_to(mut h, .Viewport, base.Point { x, y })
++    (ox,oy)
+ }
+ 
+ /// A wheel turn over a frame that had no more to scroll: the pages around it go on.
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index 6209dde..63530d5 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -227,6 +227,20 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+                     h.view.tree = layout.run(h.doc,h.view.styles,mut h.db,sizes,opts)
+                 }
+             }
++            // Classic bars consume layout space. Start without automatic
++            // gutters on every new layout, then account for cross-axis overflow.
++            if h.bar_width > 0.0 && !h.bar_overlay && h.view.parent == NO_SLOT {
++                for _axis in 0..2 {
++                    let .Some(bar) = h.scroll_bar(0) else { break }
++                    let reserved = h.view.tree.boxes[0].border.r
++                    let w = std.f32.max(1.0,h.view.size.w - std.f32.max(0.0,bar.style.width-reserved))
++                    let height = std.f32.max(1.0,h.view.size.h - bar.style.height)
++                    if w >= opts.viewport.w && height >= opts.viewport.h { break }
++                    opts.viewport.w = std.f32.min(opts.viewport.w,w)
++                    opts.viewport.h = std.f32.min(opts.viewport.h,height)
++                    h.view.tree = layout.run(h.doc,h.view.styles,mut h.db,sizes,opts)
++                }
++            }
+             if trace {
+                 let ns = std.perf.now_ns() - start
+                 if h.view.tree.republished > before { how.push(" same") }
+@@ -280,6 +294,18 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+         h.note("the page is too large to lay out: the end of it was left out")
+     }
+     h.view.layout_dirty = false
++    if h.bar_width > 0.0 && h.view.parent == NO_SLOT {
++        h.view.scroll_boxes.clear()
++        h.view.scroll_boxes.push(0)
++        for i in 1u32..h.view.tree.boxes.len().to_u32() {
++            let x: view layout.LBox = h.view.tree.boxes[i]
++            if x.node.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[x.node.ix] != i || x.style >= h.view.styles.pool.len() { continue }
++            let style: view css.ComputedStyle = h.view.styles.pool[x.style]
++            if !(style.overflow_x is .Auto | .Scroll || style.overflow_y is .Auto | .Scroll) { continue }
++            if h.scroll_bar(i).is_some() { h.view.scroll_boxes.push(i) }
++            if h.view.scroll_boxes.len() >= 512 { break }
++        }
++    }
+     restore_scroll(mut h)
+     if absent { assert target.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[target.ix] == layout.NONE }
+     true
