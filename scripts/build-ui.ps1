@@ -13,8 +13,15 @@ Push-Location "$PSScriptRoot\..\desktop\ui"
 try {
     New-Item lib -ItemType Directory -Force | Out-Null
     Copy-Item "$bin\blood_controller.dll.lib" lib\blood_controller.lib -Force
-    & $Blood pkg fetch --frozen
+    # --frozen requires local provenance receipts, absent on a clean checkout.
+    $locked = (Get-FileHash -LiteralPath package.lock).Hash
+    & $Blood pkg fetch
     if ($LASTEXITCODE) { throw 'Blood UI fetch failed' }
+    if ((Get-FileHash -LiteralPath package.lock).Hash -ne $locked) {
+        throw 'Blood UI fetch changed package.lock; review the dependency changes'
+    }
+    & $Blood pkg fetch --frozen --offline
+    if ($LASTEXITCODE) { throw 'Blood UI lock verification failed' }
     & $Blood check --all-errors
     if ($LASTEXITCODE) { throw 'Blood UI check failed' }
     & $Blood build blood_desktop.main -o blood-ui.exe
