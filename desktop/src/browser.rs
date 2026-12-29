@@ -63,12 +63,17 @@ pub struct Tab {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
     pub error: String,
 }
 
 enum Request {
     Attach(String),
+    Foreground,
+    Context(String, u64),
     History(String, i64),
+    NavigationState(String),
     Copy,
     Check,
 }
@@ -82,6 +87,9 @@ pub struct Browser {
     pub size: [usize; 2],
     pub pixels: Option<surface::Bitmap>,
     pub clipboard: Option<String>,
+    pub context_link: Option<String>,
+    context_generation: u64,
+    foreground: Option<String>,
     pub closed: bool,
     pub direct: bool,
     pub frames: u64,
@@ -113,6 +121,9 @@ impl Browser {
             size: [1080, 640],
             pixels: None,
             clipboard: None,
+            context_link: None,
+            context_generation: 0,
+            foreground: None,
             closed: false,
             direct: false,
             frames: 0,
@@ -141,8 +152,46 @@ impl Browser {
         self.engine.send(&t.sid, method, params)
     }
     pub fn new_tab(&mut self, url: &str) {
-        self.engine
+        let id = self
+            .engine
             .send("", "Target.createTarget", json!({"url":url}));
+        self.pending.insert(id, Request::Foreground);
+    }
+    pub fn background_tab(&mut self, url: &str) {
+        if let Some(url) = web_link(url) {
+            self.engine.send(
+                "",
+                "Target.createTarget",
+                json!({"url":url,"background":true}),
+            );
+        }
+    }
+    // Blood dispatches contextmenu on right down. Observe that actual event
+    // through release so preventDefault in a later page handler is respected.
+    pub fn watch_context(&mut self) {
+        self.cancel_context();
+        self.command(
+            "Runtime.evaluate",
+            json!({"expression":include_str!("context-down.js")}),
+        );
+    }
+    pub fn finish_context(&mut self) {
+        let Some(t) = self.tab() else { return };
+        let session = t.sid.clone();
+        let id = self.command(
+            "Runtime.evaluate",
+            json!({
+                "expression":include_str!("context-up.js"), "returnByValue":true
+            }),
+        );
+        if id != 0 {
+            self.pending
+                .insert(id, Request::Context(session, self.context_generation));
+        }
+    }
+    pub fn cancel_context(&mut self) {
+        self.context_generation = self.context_generation.wrapping_add(1);
+        self.context_link = None;
     }
     pub fn close(&mut self, index: usize) {
         if let Some(t) = self.tabs.get(index) {
@@ -151,6 +200,7 @@ impl Browser {
         }
     }
     pub fn go(&mut self, url: &str) {
+        self.cancel_context();
         self.editing = false;
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.error.clear();
@@ -166,6 +216,13 @@ impl Browser {
                 Request::History(self.tabs[self.active].sid.clone(), delta),
             );
         }
+    }
+    fn refresh_navigation(&mut self, session: &str) {
+        let id = self
+            .engine
+            .send(session, "Page.getNavigationHistory", json!({}));
+        self.pending
+            .insert(id, Request::NavigationState(session.into()));
     }
     pub fn copy(&mut self) {
         let id=self.command("Runtime.evaluate",json!({"expression":"(()=>{const e=document.activeElement;return e && typeof e.selectionStart==='number' ? e.value.slice(e.selectionStart,e.selectionEnd) : String(getSelection())})()","returnByValue":true}));
@@ -213,6 +270,7 @@ impl Browser {
         if i >= self.tabs.len() {
             return;
         }
+        self.cancel_context();
         if self.tab().is_some_and(|t| !t.sid.is_empty()) {
             self.command("Page.stopScreencast", json!({}));
         }
@@ -294,6 +352,26 @@ impl Browser {
                 return;
             }
             match pending {
+                Some(Request::Foreground) => {
+                    if let Some(id) = reply["targetId"].as_str() {
+                        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                            if self.active != i {
+                                self.activate(i);
+                            }
+                        } else {
+                            self.foreground = Some(id.to_owned());
+                        }
+                    }
+                }
+                Some(Request::Context(session, generation)) => {
+                    if generation == self.context_generation
+                        && self.tab().is_some_and(|t| t.sid == session)
+                    {
+                        if let Some(value) = reply["result"]["value"].as_str() {
+                            self.context_link = Some(web_link(value).unwrap_or_default());
+                        }
+                    }
+                }
                 Some(Request::Attach(target)) => {
                     if let Some(i) = self.tabs.iter().position(|t| t.id == target) {
                         let Some(session) = reply["sessionId"].as_str() else {
@@ -301,9 +379,17 @@ impl Browser {
                         };
                         self.tabs[i].sid = session.into();
                         self.engine.send(session, "Page.enable", json!({}));
+                        self.refresh_navigation(session);
                         if self.active == i {
                             self.activate(i);
                         }
+                    }
+                }
+                Some(Request::NavigationState(session)) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.sid == session) {
+                        let at = reply["currentIndex"].as_u64().unwrap_or(0) as usize;
+                        t.can_back = at > 0;
+                        t.can_forward = reply["entries"].get(at.saturating_add(1)).is_some();
                     }
                 }
                 Some(Request::History(session, delta)) => {
@@ -363,7 +449,15 @@ impl Browser {
                         id: id.into(),
                         ..Tab::default()
                     });
-                    self.activate(i);
+                    // Detached pages (including engine middle-click popups)
+                    // stay in the background. Explicit new-tab requests select
+                    // their target by ID regardless of reply/event ordering.
+                    if self.foreground.as_deref() == Some(id) {
+                        self.foreground = None;
+                        self.activate(i);
+                    } else if i == 0 || info["openerId"].is_string() {
+                        self.activate(i);
+                    }
                     i
                 };
                 self.location(i, info["url"].as_str().unwrap_or(""));
@@ -419,8 +513,10 @@ impl Browser {
                 if let Some(i) = tab {
                     match method {
                         "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
-                            self.location(i, p["frame"]["url"].as_str().unwrap_or(""))
+                            self.location(i, p["frame"]["url"].as_str().unwrap_or(""));
+                            self.refresh_navigation(sid);
                         }
+                        "Page.navigatedWithinDocument" => self.refresh_navigation(sid),
                         "Page.frameStartedLoading" => self.tabs[i].loading = true,
                         "Page.frameStoppedLoading" | "Page.loadEventFired" => {
                             self.tabs[i].loading = false
@@ -455,6 +551,13 @@ impl Browser {
 
 pub fn is_web(u: &str) -> bool {
     u.starts_with("http://") || u.starts_with("https://")
+}
+
+fn web_link(url: &str) -> Option<String> {
+    if url.len() > 16384 || !is_web(url) {
+        return None;
+    }
+    destination(url).filter(|url| is_web(url))
 }
 
 #[cfg(test)]

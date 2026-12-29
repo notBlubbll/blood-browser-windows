@@ -1,0 +1,74 @@
+namespace blood_desktop
+
+// Slot 1 is the live page. Load the Chromium masks only on a DPI change.
+priv fn symbol_slot(name: str) -> u32 {
+    match name {
+        "back" => 2u32
+        "forward" => 3u32
+        "reload" => 4u32
+        "home" => 5u32
+        "menu" => 6u32
+        "star" => 7u32
+        "starred" => 8u32
+        "sliders" => 9u32
+        "search" => 10u32
+        "globe" => 11u32
+        "chevron" => 12u32
+        "plus" => 13u32
+        "close" => 14u32
+        "minimize" => 15u32
+        "maximize10" => 16u32
+        "restore10" => 17u32
+        "maximize11" => 18u32
+        "restore11" => 19u32
+        "exit" => 20u32
+        "footL" => 21u32
+        "footR" => 22u32
+        "favicon" => 23u32
+        "stop" => 24u32
+        "folder" => 25u32
+        "http" => 26u32
+        "warning" => 27u32
+        _ => 0u32
+    }
+}
+
+fn load_symbols(mut window: ui.Window, dpi: u64) -> bool needs { Controller, ui.WindowHost } {
+    let pixels = std.buf.filled<u8>(32768, 0u8)
+    for name in ["back", "forward", "reload", "home", "menu", "star", "starred",
+                 "sliders", "search", "globe", "chevron", "plus", "close",
+                 "minimize", "maximize10", "restore10", "maximize11", "restore11",
+                 "exit", "footL", "footR", "favicon", "stop", "folder", "http", "warning"] {
+        let color: u32 = if name.starts_with("foot") { 0x6f161c } else { 0xffffff }
+        let n = Controller.icon(name, dpi, color, mut std.buf.slice_u8_mut(mut pixels, 0, 32768))
+        if n == 0 || n > 90 { return false }
+        let slot = ui.ExternalSlot { raw: symbol_slot(name) }
+        if !window.upload_external(slot, std.buf.slice_u8(pixels, 0, n * n * 4), n, n, ui.PixelOrder.Rgba8) { return false }
+    }
+    true
+}
+
+fn glyph(mut v: ui.View<Msg>, key: str, name: str, size: f32) {
+    let slot = ui.ExternalSlot { raw: symbol_slot(name) }
+    v.image(key, ui.Size { w: size, h: size }, ui.ImageId.external(slot))
+}
+
+fn caption(mut v: ui.View<Msg>, flags: u64) {
+    let modern = (flags & 256) != 0
+    let zoomed = (flags & 128) != 0
+    let middle = if zoomed { if modern { "restore11" } else { "restore10" } }
+                 else { if modern { "maximize11" } else { "maximize10" } }
+    for i in 1u64..4u64 {
+        let hot = (flags & 3) == i
+        let down = ((flags >> 2) & 3) == i
+        let color = if !hot { ui.Color.clear() }
+            else if i == 3 { ui.Color.from_rgb(0xe81123, if down { 152.0 / 255.0 } else { 1.0 }) }
+            else { ui.Color.from_rgb(0xffffff, if down { 51.0 / 255.0 } else { 26.0 / 255.0 }) }
+        let style = v.style(ui.Style { bg: .Some(color) })
+        if i > 1 { v.rect("gap$i", ui.Box { w: .Fixed(1.0), h: .Fill }) }
+        v.row("caption$i", ui.Box { w: .Fixed(45.0), h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
+            glyph(mut v, "symbol", if i == 1 { "minimize" } else if i == 2 { middle } else { "exit" }, 10.0)
+        }
+        v.describe(0u8, if i == 1 { "Minimize" } else if i == 3 { "Close" } else if zoomed { "Restore" } else { "Maximize" })
+    }
+}

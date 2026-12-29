@@ -341,7 +341,7 @@ impl Desktop {
                 .font(FontId::proportional(15.))
                 .desired_width(w - 26.)
                 .margin(Margin::symmetric(12, 7))
-                .background_color(Color32::from_rgb(75, 16, 21))
+                .background_color(Color32::from_rgb(60, 29, 33))
                 .show(ui);
             if self.focus || field.response.gained_focus() {
                 self.focus = false;
@@ -526,7 +526,41 @@ impl eframe::App for Desktop {
                     );
                     let (events, hover, mods) =
                         ctx.input(|i| (i.events.clone(), i.pointer.hover_pos(), i.modifiers));
-                    self.input.dispatch(b, r, hover, &events, mods);
+                    if let Some(url) = b.context_link.clone() {
+                        let popup = Area::new(Id::new("context-menu"))
+                            .order(Order::Foreground)
+                            .default_pos(hover.unwrap_or(r.center()))
+                            .movable(false)
+                            .show(ctx, |ui| {
+                                Frame::popup(ui.style()).show(ui, |ui| {
+                                    if !url.is_empty()
+                                        && ui.button("Open link in new tab").clicked()
+                                    {
+                                        b.background_tab(&url);
+                                        b.cancel_context();
+                                    }
+                                    if ui.button("Back").clicked() {
+                                        b.history_move(-1);
+                                        b.cancel_context();
+                                    }
+                                    if ui.button("Reload").clicked() {
+                                        b.command("Page.reload", json!({}));
+                                        b.cancel_context();
+                                    }
+                                    if ui.button("Copy selection").clicked() {
+                                        b.copy();
+                                        b.cancel_context();
+                                    }
+                                })
+                            });
+                        if popup.response.clicked_elsewhere()
+                            || ctx.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            b.cancel_context();
+                        }
+                    } else {
+                        self.input.dispatch(b, r, hover, &events, mods);
+                    }
                 } else {
                     ui.centered_and_justified(|ui| ui.spinner());
                 }

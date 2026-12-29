@@ -32,6 +32,10 @@ try {
     Copy-Item "$BloodHome\UNICODE-LICENSE.txt" "$target\Blood-UNICODE-LICENSE.txt" -Force
     $notices = [Text.StringBuilder]::new()
     [void]$notices.AppendLine([IO.File]::ReadAllText("$root\desktop\Spicy-Red-LICENSE.txt"))
+    [void]$notices.AppendLine("Chromium 159.0.8154.113 - Windows frame and vector icons")
+    foreach ($license in Get-ChildItem "$root\desktop\chromium\*LICENSE*" -File) {
+        [void]$notices.AppendLine([IO.File]::ReadAllText($license.FullName))
+    }
     [void]$notices.AppendLine()
     $texts = @{}
     foreach ($dep in $meta.packages) {
@@ -62,6 +66,7 @@ try {
     [IO.File]::WriteAllText("$target\Desktop-dependencies.txt", $notices.ToString())
 } finally { Pop-Location }
 Copy-Item "$root\docs\desktop.md" $target -Force
+Copy-Item "$root\docs\chromium-frame.md" $target -Force
 if ($Smoke) {
     $result = "$root\out\desktop-smoke.txt"
     if (Test-Path $result) { Remove-Item -LiteralPath $result }
@@ -78,6 +83,6 @@ if ($Smoke) {
 }
 $zip = "$root\out\blood-desktop-windows-x64.zip"
 $items = @($engine, 'blood-desktop.exe', 'revision.txt', 'SHA256SUMS-windows-x64', 'LICENSE', 'THIRD-PARTY.md', 'UNICODE-LICENSE.txt', 'Desktop-dependencies.txt', 'desktop.md')
-$items += @('blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
+$items += @('chromium-frame.md', 'blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
 Compress-Archive -LiteralPath @($items | ForEach-Object {Join-Path $target $_}) -DestinationPath $zip -Force
 Get-FileHash $zip

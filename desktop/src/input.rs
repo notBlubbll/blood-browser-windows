@@ -121,8 +121,14 @@ impl Input {
                         self.buttons &= !bit;
                     }
                     let (x, y) = coords(*pos);
+                    if *pressed && *button == PointerButton::Secondary {
+                        b.watch_context();
+                    }
                     b.command("Input.dispatchMouseEvent",json!({"type":if *pressed{"mousePressed"}else{"mouseReleased"},
                         "x":x,"y":y,"buttons":self.buttons,"button":name,"clickCount":1,"modifiers":mods(*modifiers)}));
+                    if !pressed && *button == PointerButton::Secondary {
+                        b.finish_context();
+                    }
                 }
                 Event::MouseWheel {
                     delta,

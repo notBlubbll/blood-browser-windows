@@ -1,0 +1,367 @@
+{
+  "schema": "blood-browser desktop/chromium/icons sources v1",
+  "chromium": {
+    "version": "159.0.8154.113",
+    "version_evidence": "chrome/VERSION at the pinned commit: MAJOR=159, MINOR=0, BUILD=8154, PATCH=113",
+    "revision": "d5259508ce2741a8a95a777bc5322901f84ffbf2",
+    "googlesource_base": "https://chromium.googlesource.com/chromium/src/+/d5259508ce2741a8a95a777bc5322901f84ffbf2/",
+    "raw_github_base": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/"
+  },
+  "variant_selected": "Chromium 159 Windows desktop, LTR, non-touch, source-default feature flags. The files are verbatim downloads from the pinned commit. scripts/chromium-icons.py verifies their SHA-256 digests before rasterization.",
+  "feature_gates": [
+    {
+      "file": "ui/base/ui_base_features.cc",
+      "lines": "510",
+      "quote": "BASE_FEATURE(kDesktopGlowUp, base::FEATURE_DISABLED_BY_DEFAULT);"
+    },
+    {
+      "file": "ui/base/ui_base_features.cc",
+      "lines": "516",
+      "quote": "BASE_FEATURE(kRoundedIcons, base::FEATURE_DISABLED_BY_DEFAULT);"
+    },
+    {
+      "file": "ui/base/ui_base_features.cc",
+      "lines": "552-555",
+      "quote": "bool IsRoundedIconsEnabled() {\n  return base::FeatureList::IsEnabled(kDesktopGlowUp) ||\n         base::FeatureList::IsEnabled(kRoundedIcons);\n}"
+    },
+    {
+      "file": "chrome/browser/ui/tabs/features.cc",
+      "lines": "23",
+      "quote": "BASE_FEATURE(kTabStripUnification, base::FEATURE_DISABLED_BY_DEFAULT);"
+    },
+    {
+      "file": "chrome/common/chrome_features.cc",
+      "lines": "1962",
+      "quote": "BASE_FEATURE(kWebUIReloadButton, base::FEATURE_DISABLED_BY_DEFAULT);"
+    },
+    {
+      "file": "chrome/common/chrome_features.cc",
+      "lines": "2011",
+      "quote": "BASE_FEATURE(kWebUILocationBar, base::FEATURE_DISABLED_BY_DEFAULT);"
+    },
+    {
+      "file": "chrome/common/chrome_features.cc",
+      "lines": "2015",
+      "quote": "BASE_FEATURE(kWebUIToolbar, base::FEATURE_DISABLED_BY_DEFAULT);"
+    }
+  ],
+  "variant_note": "With kDesktopGlowUp and kRoundedIcons disabled (source defaults) IsRoundedIconsEnabled() is false, so Chromium uses the 'ChromeRefreshOld' vector icon in each code path. The rounded (GlowUp) alternate is recorded per icon under 'rounded_alternate' but is not saved. kTabStripUnification is also disabled by default, so HorizontalTabStripRegionViewOld supplies the new-tab button; the new variant and browser_actions.cc use the same icon constants.",
+  "name_generation": "components/vector_icons/aggregate_vector_icons.py: GetIconName(name) = 'k' + ''.join(w.capitalize() for w in name.split('_')) + 'Icon'. components/vector_icons headers put icons in namespace vector_icons; chrome/app/vector_icons headers put them in the global namespace; components/omnibox/browser/vector_icons headers put them in namespace omnibox.",
+  "icons": {
+    "folder": "components/vector_icons/folder_chrome_refresh_old.icon",
+    "http": "components/omnibox/browser/vector_icons/http_chrome_refresh_old.icon",
+    "stop": "chrome/app/vector_icons/navigate_stop_chrome_refresh_old.icon",
+    "warning": "components/vector_icons/not_secure_warning_chrome_refresh_old.icon",
+    "back": "components/vector_icons/back_arrow_chrome_refresh_old.icon",
+    "forward": "components/vector_icons/forward_arrow_chrome_refresh_old.icon",
+    "reload": "components/vector_icons/reload_chrome_refresh_old.icon",
+    "home": "chrome/app/vector_icons/navigate_home_chrome_refresh_old.icon",
+    "star": "components/omnibox/browser/vector_icons/star_chrome_refresh_old.icon",
+    "starred": "components/omnibox/browser/vector_icons/star_active_chrome_refresh_old.icon",
+    "menu": "chrome/app/vector_icons/browser_tools_chrome_refresh_old.icon",
+    "plus": "components/vector_icons/add_old.icon",
+    "close": "chrome/app/vector_icons/close_tab_chrome_refresh_old.icon",
+    "chevron": "components/vector_icons/expand_more_old.icon",
+    "sliders": "components/omnibox/browser/vector_icons/secure_page_info_chrome_refresh_old.icon",
+    "search": "components/vector_icons/search_chrome_refresh_old.icon",
+    "globe": "components/omnibox/browser/vector_icons/page_chrome_refresh_old.icon"
+  },
+  "bitmap_icons": {
+    "favicon100.png": "ui/resources/default_100_percent/common/default_favicon.png",
+    "favicon200.png": "ui/resources/default_200_percent/common/default_favicon.png"
+  },
+  "details": {
+    "folder": {
+      "symbol": "vector_icons::kFolderChromeRefreshOldIcon",
+      "reference": {"file": "chrome/browser/ui/bookmarks/bookmark_utils.cc", "function": "GetBookmarkFolderIcon"},
+      "sha256": "08f7dfcd6e30137f91c363feac5254a946d74bd6a9fc3bb11624ddfb239a1b68"
+    },
+    "http": {
+      "symbol": "omnibox::kHttpChromeRefreshOldIcon",
+      "reference": {"file": "components/omnibox/browser/location_bar_model_util.cc", "lines": "33-36"},
+      "sha256": "1748d64d68a80148c538653173de8b6f9687fce133fd5856f8d848ced37f2a80"
+    },
+    "stop": {
+      "symbol": "kNavigateStopChromeRefreshOldIcon",
+      "reference": {"file": "chrome/browser/ui/views/toolbar/reload_button.cc", "lines": "74-76"},
+      "sha256": "53b5b5e9b0d9cadcfc6bd332b0b73e96c8b8429505f89146cab7c648b6f04872"
+    },
+    "warning": {
+      "symbol": "vector_icons::kNotSecureWarningChromeRefreshOldIcon",
+      "reference": {"file": "components/omnibox/browser/location_bar_model_util.cc", "lines": "49-51"},
+      "sha256": "7fc4b1fc739aab50d47b6146bb6beb201cf93260311c08c5f430eeca6bdbf37a"
+    },
+    "favicon100.png": {
+      "symbol": "IDR_DEFAULT_FAVICON",
+      "sha256": "ea1292ab625d163b95b31f4dd425a10a2731c12404c6db490f1ecceacb415470"
+    },
+    "favicon200.png": {
+      "symbol": "IDR_DEFAULT_FAVICON",
+      "sha256": "9c19fff3023c454ac6408aa8a75057424d05e3fdcb3fe2ebcc77fc15b95e6c9b"
+    },
+    "back": {
+      "local_file": "back.icon",
+      "chromium_path": "components/vector_icons/back_arrow_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/back_arrow_chrome_refresh_old.icon",
+      "symbol": "vector_icons::kBackArrowChromeRefreshOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "45", "quote": "\"back_arrow_chrome_refresh_old.icon\","},
+      "site": "Back button (toolbar)",
+      "reference": {
+        "file": "chrome/browser/ui/views/toolbar/back_forward_button.cc",
+        "lines": "49-54",
+        "quote": "SetVectorIcons(features::IsRoundedIconsEnabled()\n                   ? vector_icons::kArrowBackIcon\n                   : vector_icons::kBackArrowChromeRefreshOldIcon,\n               features::IsRoundedIconsEnabled()\n                   ? vector_icons::kArrowBackIcon\n                   : kBackArrowTouchOldIcon);"
+      },
+      "rounded_alternate": {"chromium_path": "components/vector_icons/arrow_back.icon", "symbol": "vector_icons::kArrowBackIcon"},
+      "size_bytes": 370,
+      "sha256": "6272de450e381f325c6be92ff32fc5624416e05989617ed6c77117d9a16c22f3",
+      "git_blob_sha1": "7ae960ddbd16d5a2dd9e545d2818db70d9999507"
+    },
+    "forward": {
+      "local_file": "forward.icon",
+      "chromium_path": "components/vector_icons/forward_arrow_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/forward_arrow_chrome_refresh_old.icon",
+      "symbol": "vector_icons::kForwardArrowChromeRefreshOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "207", "quote": "\"forward_arrow_chrome_refresh_old.icon\","},
+      "site": "Forward button (toolbar)",
+      "reference": {
+        "file": "chrome/browser/ui/views/toolbar/back_forward_button.cc",
+        "lines": "63-68",
+        "quote": "SetVectorIcons(features::IsRoundedIconsEnabled()\n                   ? vector_icons::kArrowForwardIcon\n                   : vector_icons::kForwardArrowChromeRefreshOldIcon,\n               features::IsRoundedIconsEnabled()\n                   ? vector_icons::kArrowForwardIcon\n                   : kForwardArrowTouchOldIcon);"
+      },
+      "rounded_alternate": {"chromium_path": "components/vector_icons/arrow_forward.icon", "symbol": "vector_icons::kArrowForwardIcon"},
+      "size_bytes": 364,
+      "sha256": "698c0a6acedd5d0300dea5926b5b811ec7120a06d7fc1187b779b6ad5fabbbaf",
+      "git_blob_sha1": "f70688e23424bd60a239372229734ab3bca067e1"
+    },
+    "reload": {
+      "local_file": "reload.icon",
+      "chromium_path": "components/vector_icons/reload_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/reload_chrome_refresh_old.icon",
+      "symbol": "vector_icons::kReloadChromeRefreshOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "378", "quote": "\"reload_chrome_refresh_old.icon\","},
+      "site": "Reload button (toolbar, Mode::kReload)",
+      "reference": {
+        "file": "chrome/browser/ui/views/toolbar/reload_button.cc",
+        "lines": "68-70",
+        "quote": "reload_icon_(features::IsRoundedIconsEnabled()\n                   ? vector_icons::kRefreshIcon\n                   : vector_icons::kReloadChromeRefreshOldIcon),"
+      },
+      "rounded_alternate": {"chromium_path": "components/vector_icons/refresh.icon", "symbol": "vector_icons::kRefreshIcon"},
+      "note": "While loading, the same button switches to the stop icon: non-rounded kNavigateStopChromeRefreshOldIcon = chrome/app/vector_icons/navigate_stop_chrome_refresh_old.icon (reload_button.cc:74-79; chrome/app/vector_icons/BUILD.gn:228).",
+      "size_bytes": 1034,
+      "sha256": "b8832e2d5418af6734bc6293cc668be6530757a70c11d136516e0e124b34ea49",
+      "git_blob_sha1": "4eb960f06e732478f269a3d1216da8a4558c1c34"
+    },
+    "home": {
+      "local_file": "home.icon",
+      "chromium_path": "chrome/app/vector_icons/navigate_home_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/app/vector_icons/navigate_home_chrome_refresh_old.icon",
+      "symbol": "kNavigateHomeChromeRefreshOldIcon",
+      "build_target": "//chrome/app/vector_icons:chrome_vector_icons",
+      "build_reference": {"file": "chrome/app/vector_icons/BUILD.gn", "lines": "226", "quote": "\"navigate_home_chrome_refresh_old.icon\","},
+      "site": "Home button (toolbar)",
+      "reference": {
+        "file": "chrome/browser/ui/views/toolbar/home_button.cc",
+        "lines": "155-159",
+        "quote": "SetVectorIcons(features::IsRoundedIconsEnabled()\n                   ? kHomeIcon\n                   : kNavigateHomeChromeRefreshOldIcon,\n               features::IsRoundedIconsEnabled() ? kHomeIcon\n                                                 : kNavigateHomeTouchOldIcon);"
+      },
+      "rounded_alternate": {"chromium_path": "chrome/app/vector_icons/home.icon", "symbol": "kHomeIcon"},
+      "size_bytes": 530,
+      "sha256": "ca4b6f7b0faffadfdded53b6196053bc6e3c20382853874a18c6b7361f81882e",
+      "git_blob_sha1": "a4c1379adf90d585626e88a897d285c9c56e7b2d"
+    },
+    "star": {
+      "local_file": "star.icon",
+      "chromium_path": "components/omnibox/browser/vector_icons/star_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/omnibox/browser/vector_icons/star_chrome_refresh_old.icon",
+      "symbol": "omnibox::kStarChromeRefreshOldIcon",
+      "build_target": "//components/omnibox/browser:omnibox_vector_icons",
+      "build_reference": {"file": "components/omnibox/browser/BUILD.gn", "lines": "104", "quote": "\"star_chrome_refresh_old.icon\","},
+      "site": "Bookmark star (page action kActionBookmarkThisTab), not starred",
+      "reference": {
+        "file": "chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.cc",
+        "lines": "123-131",
+        "quote": "page_action_controller_->OverrideImage(\n    kActionBookmarkThisTab,\n    ui::ImageModel::FromVectorIcon(\n        starred ? features::IsRoundedIconsEnabled()\n                      ? omnibox::kStarFilledIcon\n                      : omnibox::kStarActiveChromeRefreshOldIcon\n        : features::IsRoundedIconsEnabled()\n            ? omnibox::kStarIcon\n            : omnibox::kStarChromeRefreshOldIcon),"
+      },
+      "rounded_alternate": {"chromium_path": "components/omnibox/browser/vector_icons/star.icon", "symbol": "omnibox::kStarIcon"},
+      "note": "browser_actions.cc:1697 sets the initial action image to omnibox::kStarIcon; BookmarkPageActionController::SetStarred (called from ObserveBookmarkTabHelper at lines 73-81) immediately overrides it with the icons above.",
+      "size_bytes": 714,
+      "sha256": "c759a90ac9fe9ce32b6146bdfbbd13fab5e52f1eb3116781c9463ad48651b442",
+      "git_blob_sha1": "93027b9a86b6eaa622b3e952360ab98eefeef94e"
+    },
+    "starred": {
+      "local_file": "starred.icon",
+      "chromium_path": "components/omnibox/browser/vector_icons/star_active_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/omnibox/browser/vector_icons/star_active_chrome_refresh_old.icon",
+      "symbol": "omnibox::kStarActiveChromeRefreshOldIcon",
+      "build_target": "//components/omnibox/browser:omnibox_vector_icons",
+      "build_reference": {"file": "components/omnibox/browser/BUILD.gn", "lines": "103", "quote": "\"star_active_chrome_refresh_old.icon\","},
+      "site": "Bookmark star (page action kActionBookmarkThisTab), starred",
+      "reference": {
+        "file": "chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.cc",
+        "lines": "123-131",
+        "quote": "page_action_controller_->OverrideImage(\n    kActionBookmarkThisTab,\n    ui::ImageModel::FromVectorIcon(\n        starred ? features::IsRoundedIconsEnabled()\n                      ? omnibox::kStarFilledIcon\n                      : omnibox::kStarActiveChromeRefreshOldIcon\n        : features::IsRoundedIconsEnabled()\n            ? omnibox::kStarIcon\n            : omnibox::kStarChromeRefreshOldIcon),"
+      },
+      "rounded_alternate": {"chromium_path": "components/omnibox/browser/vector_icons/star_filled.icon", "symbol": "omnibox::kStarFilledIcon"},
+      "size_bytes": 442,
+      "sha256": "09e39a426dc0482dd937b09c155260f6807a2553071052629efe0d65df43cf68",
+      "git_blob_sha1": "c8ef7bb8df3ff194f1fb9cb5edf6b250a7114b1d"
+    },
+    "menu": {
+      "local_file": "menu.icon",
+      "chromium_path": "chrome/app/vector_icons/browser_tools_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/app/vector_icons/browser_tools_chrome_refresh_old.icon",
+      "symbol": "kBrowserToolsChromeRefreshOldIcon",
+      "build_target": "//chrome/app/vector_icons:chrome_vector_icons",
+      "build_reference": {"file": "chrome/app/vector_icons/BUILD.gn", "lines": "63", "quote": "\"browser_tools_chrome_refresh_old.icon\","},
+      "site": "App menu button (three-dot menu, toolbar right)",
+      "reference": {
+        "file": "chrome/browser/ui/views/toolbar/browser_app_menu_button.cc",
+        "lines": "153-159",
+        "quote": "void BrowserAppMenuButton::UpdateIcon() {\n  const gfx::VectorIcon& icon =\n      ui::TouchUiController::Get()->touch_ui()\n          ? features::IsRoundedIconsEnabled() ? kMoreVertIcon\n                                              : kBrowserToolsTouchOldIcon\n      : features::IsRoundedIconsEnabled() ? kMoreVertIcon\n                                          : kBrowserToolsChromeRefreshOldIcon;"
+      },
+      "rounded_alternate": {"chromium_path": "chrome/app/vector_icons/more_vert.icon", "symbol": "kMoreVertIcon"},
+      "size_bytes": 1437,
+      "sha256": "cd8e0f2b7df4e8dafd50deea7dff659983f03a443e47437e3a43e9308f0739d7",
+      "git_blob_sha1": "3de5af20a2abdc61af054e60e90045e890eae19b"
+    },
+    "plus": {
+      "local_file": "plus.icon",
+      "chromium_path": "components/vector_icons/add_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/add_old.icon",
+      "symbol": "vector_icons::kAddOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "30", "quote": "\"add_old.icon\","},
+      "site": "New tab button (tab strip plus)",
+      "reference": {
+        "file": "chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc",
+        "lines": "224-232",
+        "quote": "if (ShouldShowNewTabButton(browser)) {\n  std::unique_ptr<TabStripControlButton> tab_strip_control_button =\n      std::make_unique<NewTabButton>(\n          base::BindRepeating(&TabStrip::NewTabButtonPressed,\n                              base::Unretained(tab_strip_)),\n          features::IsRoundedIconsEnabled()\n              ? vector_icons::kAddWeight500CustomIcon\n              : vector_icons::kAddOldIcon,"
+      },
+      "additional_references": [
+        {"file": "chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc", "lines": "1149-1155", "quote": "std::unique_ptr<TabStripRegionView> CreateHorizontalTabStripRegionView(\n    BrowserView* browser_view) {\n  if (base::FeatureList::IsEnabled(tabs::kTabStripUnification)) {\n    return std::make_unique<HorizontalTabStripRegionViewNew>(browser_view);\n  }\n  return std::make_unique<HorizontalTabStripRegionViewOld>(browser_view);\n}"},
+        {"file": "chrome/browser/ui/browser_actions.cc", "lines": "1435-1445", "quote": ".SetActionId(kActionNewTab)\n.SetText(GetCleanTitleText(l10n_util::GetStringUTF16(IDS_NEW_TAB)))\n.SetTooltipText(\n    GetCleanTooltipText(l10n_util::GetStringUTF16(IDS_NEW_TAB)))\n.SetAccelerator(\n    ui::Accelerator(GetAcceleratorForCommandId(IDC_NEW_TAB)))\n.SetImage(ui::ImageModel::FromVectorIcon(\n    features::IsRoundedIconsEnabled()\n        ? vector_icons::kAddWeight500CustomIcon\n        : vector_icons::kAddOldIcon,\n    ui::kColorIcon))"}
+      ],
+      "rounded_alternate": {"chromium_path": "components/vector_icons/add_weight500_custom.icon", "symbol": "vector_icons::kAddWeight500CustomIcon"},
+      "size_bytes": 384,
+      "sha256": "14fc989ca1d0a46e997e8e074f7513d4e05983c81c944d343226edbb60dc1a8f",
+      "git_blob_sha1": "74c7907ba3c668607c9a72ef3684705593df21c0"
+    },
+    "close": {
+      "local_file": "close.icon",
+      "chromium_path": "chrome/app/vector_icons/close_tab_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/chrome/app/vector_icons/close_tab_chrome_refresh_old.icon",
+      "symbol": "kCloseTabChromeRefreshOldIcon",
+      "build_target": "//chrome/app/vector_icons:chrome_vector_icons",
+      "build_reference": {"file": "chrome/app/vector_icons/BUILD.gn", "lines": "87", "quote": "\"close_tab_chrome_refresh_old.icon\","},
+      "site": "Tab close button (X on each tab)",
+      "reference": {
+        "file": "chrome/browser/ui/views/tabs/tab/tab_close_button.cc",
+        "lines": "208-211",
+        "quote": "void TabCloseButton::UpdateIcon() {\n  const auto& icon = features::IsRoundedIconsEnabled()\n                         ? kCloseWeight500CustomIcon\n                         : kCloseTabChromeRefreshOldIcon;"
+      },
+      "rounded_alternate": {"chromium_path": "chrome/app/vector_icons/close_weight500_custom.icon", "symbol": "kCloseWeight500CustomIcon"},
+      "size_bytes": 388,
+      "sha256": "d63657e0bcc101629a3809038e1ecdb67e2538ceca22cff945d9e649750bf8ac",
+      "git_blob_sha1": "bb7ace32f24713c8e22b68f0ac44e896575b9fd4"
+    },
+    "chevron": {
+      "local_file": "chevron.icon",
+      "chromium_path": "components/vector_icons/expand_more_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/expand_more_old.icon",
+      "symbol": "vector_icons::kExpandMoreOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "172", "quote": "\"expand_more_old.icon\","},
+      "site": "Tab search button (down chevron at the end of the horizontal tab strip)",
+      "reference": {
+        "file": "chrome/browser/ui/views/tabs/shared/tab_strip_combo_button.cc",
+        "lines": "418-426",
+        "quote": "const bool use_vertical_strip_icon = context_ == Context::kVerticalTabStrip;\n\nGetEndButtonActionItem()->SetImage(ui::ImageModel::FromVectorIcon(\n    use_vertical_strip_icon\n        ? (features::IsRoundedIconsEnabled() ? kManageSearchIcon\n                                             : kTabSearchTabStripOldIcon)\n        : (features::IsRoundedIconsEnabled()\n               ? vector_icons::kKeyboardArrowDownIcon\n               : vector_icons::kExpandMoreOldIcon)));"
+      },
+      "additional_references": [
+        {"file": "chrome/browser/ui/browser_actions.cc", "lines": "1290-1296", "quote": "kActionTabSearch, IDS_TAB_SEARCH_MENU, IDS_TAB_SEARCH_MENU,\norganizer_panel::IsOrganizerPanelFeatureEnabled()\n    ? (features::IsRoundedIconsEnabled() ? kManageSearchIcon\n                                         : kTabSearchTabStripOldIcon)\n    : (features::IsRoundedIconsEnabled()\n           ? vector_icons::kKeyboardArrowDownIcon\n           : vector_icons::kExpandMoreOldIcon))"},
+        {"file": "chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc", "lines": "186-187", "quote": "combo_button_ = AddChildView(std::make_unique<TabStripComboButton>(\n    browser, TabStripComboButton::Context::kHorizontalTabStrip));"}
+      ],
+      "rounded_alternate": {"chromium_path": "components/vector_icons/keyboard_arrow_down.icon", "symbol": "vector_icons::kKeyboardArrowDownIcon"},
+      "note": "The vertical tab strip uses a different icon (non-rounded kTabSearchTabStripOldIcon = chrome/app/vector_icons/tab_search_tab_strip_old.icon); the horizontal Windows tab strip uses expand_more_old.icon.",
+      "size_bytes": 329,
+      "sha256": "ec7853b3fc7306ff52c864fab503c81777f3bf9dcfdf7327c80a84f4d099d5cc",
+      "git_blob_sha1": "932d2f590e2fbafaed8b6edb9b6feac1c01eab9d"
+    },
+    "sliders": {
+      "local_file": "sliders.icon",
+      "chromium_path": "components/omnibox/browser/vector_icons/secure_page_info_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/omnibox/browser/vector_icons/secure_page_info_chrome_refresh_old.icon",
+      "symbol": "omnibox::kSecurePageInfoChromeRefreshOldIcon",
+      "build_target": "//components/omnibox/browser:omnibox_vector_icons",
+      "build_reference": {"file": "components/omnibox/browser/BUILD.gn", "lines": "98", "quote": "\"secure_page_info_chrome_refresh_old.icon\","},
+      "site": "Location bar leading icon for a secure (HTTPS) page -- the page info / site controls button (sliders glyph)",
+      "reference": {
+        "file": "components/omnibox/browser/location_bar_model_util.cc",
+        "lines": "32-40",
+        "quote": "switch (security_level) {\n  case security_state::NONE:\n    return features::IsRoundedIconsEnabled()\n               ? omnibox::kInfoIcon\n               : omnibox::kHttpChromeRefreshOldIcon;\n  case security_state::SECURE:\n    return features::IsRoundedIconsEnabled()\n               ? omnibox::kPageInfoCustomIcon\n               : omnibox::kSecurePageInfoChromeRefreshOldIcon;"
+      },
+      "additional_references": [
+        {"file": "chrome/browser/ui/views/location_bar/location_icon_view.cc", "lines": "206-211", "quote": "const bool is_page_info_icon =\n    icon.IsVectorIcon() &&\n    icon.GetVectorIcon().vector_icon() ==\n        (features::IsRoundedIconsEnabled()\n             ? &omnibox::kPageInfoCustomIcon\n             : &omnibox::kSecurePageInfoChromeRefreshOldIcon);"},
+        {"file": "chrome/browser/ui/omnibox/chrome_omnibox_client.cc", "lines": "519-520", "quote": "const gfx::VectorIcon& ChromeOmniboxClient::GetVectorIcon() const {\n  return location_bar_->GetLocationBarModel()->GetVectorIcon();"},
+        {"file": "chrome/browser/ui/omnibox/omnibox_view.cc", "lines": "80-84", "quote": "if (controller()->edit_model()->ShouldShowCurrentPageIcon()) {\n  return ui::ImageModel::FromVectorIcon(\n      controller()->client()->GetVectorIcon(), color_current_page_icon,\n      dip_size);"},
+        {"file": "chrome/browser/ui/views/location_bar/location_bar_view.cc", "lines": "2580-2582", "quote": "return omnibox_view_\n           ? omnibox_view_->GetIcon(\n                 dip_size, location_icon_view_->GetForegroundColor(),"}
+      ],
+      "rounded_alternate": {"chromium_path": "components/omnibox/browser/vector_icons/page_info_custom.icon", "symbol": "omnibox::kPageInfoCustomIcon"},
+      "note": "This is the sliders/tune-looking page info icon Chromium shows for SECURE pages. For security_state::NONE (HTTP) the location icon is omnibox::kHttpChromeRefreshOldIcon (components/omnibox/browser/vector_icons/http_chrome_refresh_old.icon); for WARNING it is vector_icons::kNotSecureWarningChromeRefreshOldIcon. components/vector_icons/tune.icon exists but is not the page info icon.",
+      "size_bytes": 2010,
+      "sha256": "060831f98d60310f54c7c2f6de91e7f68bcece07951f176a22bb72745e452b0b",
+      "git_blob_sha1": "482ae23a2855c232de3bfcb4c8230864b0295ccb"
+    },
+    "search": {
+      "local_file": "search.icon",
+      "chromium_path": "components/vector_icons/search_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/vector_icons/search_chrome_refresh_old.icon",
+      "symbol": "vector_icons::kSearchChromeRefreshOldIcon",
+      "build_target": "//components/vector_icons:components_vector_icons",
+      "build_reference": {"file": "components/vector_icons/BUILD.gn", "lines": "397", "quote": "\"search_chrome_refresh_old.icon\","},
+      "site": "Search loupe for search rows in the omnibox results (and fallback for search-type matches)",
+      "reference": {
+        "file": "components/omnibox/browser/autocomplete_match.cc",
+        "lines": "665-676",
+        "quote": "case Type::kSearchWhatYouTyped:\ncase Type::kSearchSuggestEntity:\ncase Type::kSearchSuggestProfile:\ncase Type::kContactDeprecated:\ncase Type::kVoiceSuggest:\ncase Type::kClipboardText:\ncase Type::kClipboardImage:\ncase Type::kTileSuggestion:\ncase Type::kTileRepeatableQuery:\n  return features::IsRoundedIconsEnabled()\n             ? vector_icons::kSearchIcon\n             : vector_icons::kSearchChromeRefreshOldIcon;"
+      },
+      "additional_references": [
+        {"file": "components/omnibox/browser/autocomplete_match.cc", "lines": "644-646", "quote": ": features::IsRoundedIconsEnabled()\n    ? vector_icons::kSearchIcon\n    : vector_icons::kSearchChromeRefreshOldIcon;"},
+        {"file": "components/omnibox/browser/autocomplete_match.cc", "lines": "569-571", "quote": "return features::IsRoundedIconsEnabled()\n           ? vector_icons::kSearchIcon\n           : vector_icons::kSearchChromeRefreshOldIcon;"},
+        {"file": "chrome/browser/ui/browser_actions.cc", "lines": "395-397", "quote": "return features::IsRoundedIconsEnabled()\n           ? vector_icons::kSearchIcon\n           : vector_icons::kSearchChromeRefreshOldIcon;"}
+      ],
+      "rounded_alternate": {"chromium_path": "components/vector_icons/search.icon", "symbol": "vector_icons::kSearchIcon"},
+      "size_bytes": 1087,
+      "sha256": "7ef2a0e84a7d29ecaba9c8c8a3855e9fbed8ba0db3990288c78dc3993146a851",
+      "git_blob_sha1": "647c9e465bbca47fc9231701cfa9094be05e9a60"
+    },
+    "globe": {
+      "local_file": "globe.icon",
+      "chromium_path": "components/omnibox/browser/vector_icons/page_chrome_refresh_old.icon",
+      "chromium_url": "https://raw.githubusercontent.com/chromium/chromium/d5259508ce2741a8a95a777bc5322901f84ffbf2/components/omnibox/browser/vector_icons/page_chrome_refresh_old.icon",
+      "symbol": "omnibox::kPageChromeRefreshOldIcon",
+      "build_target": "//components/omnibox/browser:omnibox_vector_icons",
+      "build_reference": {"file": "components/omnibox/browser/BUILD.gn", "lines": "88", "quote": "\"page_chrome_refresh_old.icon\","},
+      "site": "Default/favicon-less page icon (globe) for URL/page rows in the omnibox",
+      "reference": {
+        "file": "components/omnibox/browser/autocomplete_match.cc",
+        "lines": "613-631",
+        "quote": "case Type::kUrlWhatYouTyped:\ncase Type::kHistoryUrl:\ncase Type::kHistoryTitle:\ncase Type::kHistoryBody:\ncase Type::kHistoryKeyword:\ncase Type::kNavsuggest:\ncase Type::kBookmarkTitle:\ncase Type::kNavsuggestPersonalized:\ncase Type::kClipboardUrl:\ncase Type::kPhysicalWebDeprecated:\ncase Type::kPhysicalWebOverflowDeprecated:\ncase Type::kTabSearchDeprecated:\ncase Type::kTileNavsuggest:\ncase Type::kTileMostVisitedSite:\ncase Type::kOpenTab:\ncase Type::kHistoryEmbeddings:\n  return features::IsRoundedIconsEnabled()\n             ? omnibox::kPublicIcon\n             : omnibox::kPageChromeRefreshOldIcon;"
+      },
+      "additional_references": [
+        {"file": "components/omnibox/browser/autocomplete_match.cc", "lines": "764-767", "quote": "default:\n  return features::IsRoundedIconsEnabled()\n             ? omnibox::kPublicIcon\n             : omnibox::kPageChromeRefreshOldIcon;"},
+        {"file": "chrome/browser/favicon/favicon_utils.cc", "lines": "57-63", "quote": "// Gets the appropriate light or dark rasterized default favicon.\ngfx::Image GetDefaultFaviconForColorScheme(bool is_dark) {\n  const int resource_id =\n      is_dark ? IDR_DEFAULT_FAVICON_DARK : IDR_DEFAULT_FAVICON;\n  return ui::ResourceBundle::GetSharedInstance().GetNativeImageNamed(\n      resource_id);"},
+        {"file": "ui/resources/ui_resources.grd", "lines": "29", "quote": "<structure type=\"chrome_scaled_image\" name=\"IDR_DEFAULT_FAVICON\" file=\"common/default_favicon.png\" />"},
+        {"file": "chrome/browser/ui/views/tabs/tab/tab_icon.cc", "lines": "449-452", "quote": "bool TabIcon::GetNonDefaultFavicon() const {\n  const auto default_favicon =\n      favicon::GetDefaultFaviconModel(kColorTabBackgroundActiveFrameActive);\n  return !favicon_.IsEmpty() && favicon_ != default_favicon;"}
+      ],
+      "rounded_alternate": {"chromium_path": "components/omnibox/browser/vector_icons/public.icon", "symbol": "omnibox::kPublicIcon"},
+      "note": "Chromium's actual tab-strip default favicon is a raster PNG, not an .icon: IDR_DEFAULT_FAVICON = ui/resources/default_100_percent/common/default_favicon.png (a 16x16 gray globe), used through chrome/browser/favicon/favicon_utils.cc:57-63 and detected in chrome/browser/ui/views/tabs/tab/tab_icon.cc:449-452. The .icon vector globe Chromium uses for page/URL suggestions without a favicon is components/omnibox/browser/vector_icons/page_chrome_refresh_old.icon in the default (non-rounded) configuration, saved here as globe.icon. The rounded alternate is components/omnibox/browser/vector_icons/public.icon. components/vector_icons/globe.icon (16dp) and chrome/app/vector_icons/globe.icon (24dp) are separate globe icons used by other surfaces (e.g. picture-in-picture video overlay), not by the browser default favicon.",
+      "size_bytes": 1960,
+      "sha256": "2d33439a48d67db0fa668dd47a33d87dd75e98755e386d7df9681645903db0c9",
+      "git_blob_sha1": "eda82501397ded30f0b7e80646b7baaeb8884317"
+    }
+  }
+}

@@ -2,6 +2,7 @@
 //! ABI. No windowing, rendering or input polling happens on the Rust side.
 mod browser;
 mod engine;
+mod icons;
 mod surface;
 
 use browser::{destination, home, Browser};
@@ -10,7 +11,7 @@ use std::cell::RefCell;
 
 struct Controller {
     browser: Browser,
-    pressed: bool,
+    buttons: u8,
     dirty: bool,
     test: bool,
 }
@@ -35,7 +36,7 @@ pub extern "C" fn shell_start() -> u64 {
         *host.borrow_mut() = Some(Controller {
             browser,
             test,
-            pressed: false,
+            buttons: 0,
             dirty: true,
         })
     });
@@ -80,6 +81,10 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             8 => u64::from(b.check == true),
             9 => u64::from(b.direct),
             10 => u64::from(b.clipboard.is_some()),
+            11 => u64::from(b.context_link.is_some()),
+            12 => u64::from(b.tab().is_some_and(|t| t.can_back)),
+            13 => u64::from(b.tab().is_some_and(|t| t.can_forward)),
+            14 => u64::from(b.tab().is_some_and(|t| t.loading)),
             _ => 0,
         }
     })
@@ -144,6 +149,7 @@ pub unsafe extern "C" fn shell_read(key: u64, index: usize, dst: *mut u8, cap: u
                 .take()
                 .filter(|s| s.len() <= cap)
                 .unwrap_or_default(),
+            7 => b.context_link.take().unwrap_or_default(),
             _ => return 0,
         };
         let mut n = cap.min(text.len());
@@ -197,12 +203,35 @@ pub unsafe extern "C" fn shell_action(
             7=>if let Some(url)=destination(text){b.go(&url)}else{b.warn("Enter an HTTP or HTTPS address without credentials.")},
             8=>b.star(),
             9=>b.go(&home()),
-            20..=23=>{
-                if op==20 || op==21 {c.pressed=op==20;}
-                let kind=["mousePressed","mouseReleased","mouseMoved","mouseWheel"][(op-20) as usize];
+            10 => b.background_tab(text),
+            11 => b.cancel_context(),
+            13 => { b.command("Page.stopLoading", json!({})); },
+            12 => if let Some(t) = b.tabs.get(arg as usize) {
+                let url = t.url.clone();
+                if url == "blood://newtab" { b.new_tab(&home()); }
+                else if let Some(url) = destination(&url) { b.new_tab(&url); }
+            },
+            20..=23 => {
+                let (button, bit) = match op {
+                    22 | 23 => ("none", 0),
+                    _ if arg == 2 => ("right", 2),
+                    _ if arg == 4 => ("middle", 4),
+                    _ => ("left", 1),
+                };
+                if op == 20 {
+                    if bit == 2 { b.watch_context(); } else { b.cancel_context(); }
+                    c.buttons |= bit;
+                } else if op == 21 {
+                    if c.buttons & bit == 0 { return; }
+                    c.buttons &= !bit;
+                }
+                let kind = ["mousePressed","mouseReleased","mouseMoved","mouseWheel"][(op-20) as usize];
                 b.command("Input.dispatchMouseEvent",json!({"type":kind,"x":x,"y":y,"deltaX":dx,"deltaY":dy,
-                    "button":if op<=21 {"left"}else{"none"},"buttons":u8::from(c.pressed),
-                    "clickCount":if op<=21 {arg.max(1)}else{0},"modifiers":mods}));
+                    "button":button,"buttons":c.buttons,
+                    "clickCount":if bit == 0 {0} else {(arg >> 8).max(1)},"modifiers":mods}));
+                if op == 21 && bit == 2 {
+                    if x >= 0. && y >= 0. { b.finish_context(); } else { b.cancel_context(); }
+                }
             }
             24=>{b.command("Input.insertText",json!({"text":text}));}
             25|26=>{

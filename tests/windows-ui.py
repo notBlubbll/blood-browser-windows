@@ -2,11 +2,13 @@
 
 import ctypes
 import http.server
+import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
 import sys
+import tempfile
 import threading
 
 import win32con
@@ -66,18 +68,21 @@ def expect(events, path):
 
 def main(exe):
     ctypes.windll.user32.SetProcessDPIAware()
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.events = Queue()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/test"
-        env = dict(os.environ, BLOOD_DESKTOP_ALLOW_PRIVATE="1")
+        bookmarks = Path(profile) / "BloodDesktop" / "bookmarks.json"
+        bookmarks.parent.mkdir()
+        bookmarks.write_text(json.dumps([url.replace("/test", "/saved")]), encoding="utf-8")
+        env = dict(os.environ, BLOOD_DESKTOP_ALLOW_PRIVATE="1", LOCALAPPDATA=profile)
         with subprocess.Popen([exe, url], cwd=exe.parent, env=env) as process:
             try:
                 expect(server.events, "/ready/test")
                 hwnd = find_window(process)
-                click(hwnd, 60, 124)
+                click(hwnd, 60, 150)  # 86-point header plus 34-point bookmarks bar.
                 expect(server.events, "/ready/clicked")
-                click(hwnd, 390, 68)
+                click(hwnd, 390, 63)
                 key(hwnd, win32con.VK_END)
                 for _ in "clicked":
                     key(hwnd, win32con.VK_BACK)
@@ -85,6 +90,12 @@ def main(exe):
                     win32gui.PostMessage(hwnd, win32con.WM_CHAR, ord(char), 1)
                 key(hwnd, win32con.VK_RETURN)
                 expect(server.events, "/ready/typed")
+                click(hwnd, 23, 63)  # Toolbar Back.
+                expect(server.events, "/ready/clicked")
+                click(hwnd, 59, 63)  # Toolbar Forward.
+                expect(server.events, "/ready/typed")
+                click(hwnd, 45, 102)
+                expect(server.events, "/ready/saved")
                 win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
                 if process.wait(timeout=10) != 0:
                     raise RuntimeError(f"Unexpected exit: {process.returncode}")
@@ -92,7 +103,7 @@ def main(exe):
                 if process.poll() is None:
                     process.kill()
                 server.shutdown()
-    print("PASS: Win32 click, DOM navigation, address editing, Enter and window close")
+    print("PASS: Win32 click, DOM navigation, address editing, Enter, Back, Forward, bookmark and window close")
 
 
 if __name__ == "__main__":

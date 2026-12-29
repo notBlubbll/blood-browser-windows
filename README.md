@@ -8,7 +8,9 @@ The [Windows engine build and tests](https://github.com/notBlubbll/blood-browser
 
 Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml). Extract the archive and the ZIP inside it, then open `blood-desktop.exe`. Keep the files together.
 
-[Blood UI](desktop/ui/main.blood) draws the native Windows shell, including tabs, the address field, bookmarks and history. Blood Browser renders pages. A Rust controller manages the running engine and transfers frames through shared memory. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, keyboard shortcuts and limitations.
+[Blood UI](desktop/ui/main.blood) draws the Windows frame using [Chromium 159 measurements](docs/chromium-frame.md), [Chromium icons](desktop/chromium/icons/sources.json) and the [Spicy Red](https://github.com/Attacktive/Spicy-Red-Theme) palette. Tabs share the title bar with the window controls. Right-click a page, link, tab or the address bar for actions. Middle-click a link to open a background tab or a tab to close it.
+
+Blood Browser renders pages, including the new tab page. A Rust controller manages the running engine and transfers frames through shared memory. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, shortcuts and differences from Chromium.
 
 ## Run the CDP server separately
 

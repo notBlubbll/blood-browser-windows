@@ -2,6 +2,10 @@
 namespace blood_desktop
 
 extern service Controller {
+    fn attach() -> u64 = "shell_buttons_attach";
+    fn button() -> u64 = "shell_button_next";
+    fn frame_state(start: u64) -> u64 = "shell_frame_state";
+    fn icon(name: [u8], dpi: u64, color: u32, mut dst: [u8]) -> u64 = "shell_icon";
     fn start() -> u64 = "shell_start";
     fn stop() = "shell_stop";
     fn poll(w: u64, h: u64) -> u64 = "shell_poll";
@@ -10,9 +14,18 @@ extern service Controller {
     fn action(op: u64, arg: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u64, text: [u8]) = "shell_action";
 }
 
-const HEADER: f32 = 94.0
-const FOOTER: f32 = 28.0
+// Chromium 159 Windows non-touch layout. See docs/chromium-frame.md.
+const HEADER: f32 = 86.0 // 41 tab strip - 1 overlap + 46 toolbar
+const BOOKMARK_BAR: f32 = 34.0
 const SIDE: f32 = 280.0
+const MENU: u64 = 1
+const TAB_LIST: u64 = 2
+const PAGE_INFO: u64 = 3
+const PAGE_MENU: u64 = 4
+const TAB_MENU: u64 = 5
+const ADDRESS_MENU: u64 = 6
+const BOOKMARKS: u64 = 1
+const HISTORY: u64 = 2
 
 struct Action {
     op: u64
@@ -27,7 +40,9 @@ struct Action {
 
 enum Msg {
     New, Close, Back, Forward, Reload, Home, Go, Focus, Reset, Star, Cycle
-    Select(u64), Show(u64), Visit(u64), Edit(ui.FieldChange), Send(Action)
+    Select(u64), CloseAt(u64), Show(u64), Visit(u64), Edit(ui.FieldChange), Send(Action)
+    ToggleBar, Popup(u64), Dismiss, OpenSaved(u64), Previous
+    OpenLink, CopyLink, CopyAddress, PasteAddress, Duplicate
 }
 
 struct State {
@@ -36,10 +51,23 @@ struct State {
     tabs: Vec<str> = []
     active: u64 = 0
     panel: u64 = 0
+    popup: u64 = 0
+    menu_x: f32 = 0.0
+    menu_y: f32 = 0.0
+    menu_tab: u64 = 0
+    link: str = ""
+    page_buttons: u64 = 0
+    pressed_tab: Option<u64> = .None
+    bar: bool = true
+    saved: Vec<str> = []
     entries: Vec<str> = []
     starred: bool = false
+    can_back: bool = false
+    can_forward: bool = false
+    loading: bool = false
     status: str = "Starting..."
     frame: u64 = 0
+    caption_flags: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
     queue: Vec<Action> = []
 }
@@ -50,9 +78,13 @@ priv fn shortened(text: str, max: u64) -> str {
     "${text[..end]}…"
 }
 
-priv fn page_size(w: f32, h: f32, panel: u64) -> ui.Size {
+priv fn header_height(s: State) -> f32 {
+    if s.bar && !s.saved.is_empty() { HEADER + BOOKMARK_BAR } else { HEADER }
+}
+
+priv fn page_size(w: f32, h: f32, panel: u64, header: f32) -> ui.Size {
     let aside: f32 = if panel > 0 { SIDE } else { 0.0 }
-    ui.Size { w: std.num.clamp(w - aside, 1.0, 4096.0), h: std.num.clamp(h - HEADER - FOOTER, 1.0, 4096.0) }
+    ui.Size { w: std.num.clamp(w - aside, 1.0, 4096.0), h: std.num.clamp(h - header, 1.0, 4096.0) }
 }
 
 priv fn key_action(k: ui.KeyIn, down: bool, mods: u64) -> ui.Reply<Msg> {
@@ -60,7 +92,8 @@ priv fn key_action(k: ui.KeyIn, down: bool, mods: u64) -> ui.Reply<Msg> {
     let text: str = ""
     match k {
         .Char { ch } => {
-            if mods & 2 != 0 && (ch is 'l' | 't' | 'w' | 'r' | 'h' | 'd') { return .Pass }
+            if mods & 2 != 0 && (ch is 'l' | 't' | 'w' | 'r' | 'h' | 'd' | 'b' | 'o') { return .Pass }
+            if mods == 2 && ch >= '1' && ch <= '9' { return .Pass }
             if mods & 2 != 0 && ch == 'v' && down { return .Send(.Send(Action { op: 28 })) }
             if mods & 2 != 0 && ch == 'c' && down { return .Send(.Send(Action { op: 27 })) }
             code = if ch >= 'a' && ch <= 'z' { ch.to_u64() - 32 } else { ch.to_u64() }
@@ -94,8 +127,8 @@ priv fn page_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     let x = e.x
     let y = e.y
     match move e.kind {
-        .Down { clicks, .. } => .Send(.Send(Action { op: 20, arg: clicks.to_u64(), x, y, mods }))
-        .Up { .. } => .Send(.Send(Action { op: 21, x, y, mods }))
+        .Down { clicks, .. } => .Send(.Send(Action { op: 20, arg: (clicks.to_u64() << 8) | 1, x, y, mods }))
+        .Up { .. } => .Send(.Send(Action { op: 21, arg: 1, x, y, mods }))
         .Move => .Send(.Send(Action { op: 22, x, y, mods }))
         .Wheel { dx, dy, .. } => .Send(.Send(Action { op: 23, x, y, dx, dy, mods }))
         .Text { text } => .Send(.Send(Action { op: 24, text: move text }))
@@ -106,98 +139,309 @@ priv fn page_input(move e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
+// Spicy Red v1.2.0 by Attacktive. The selected tab continues into the toolbar.
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn tool(mut v: ui.View<Msg>, key: str, icon: str, label: str, hit: f32, size: f32, style: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed(hit), h: .Fixed(hit), align: .Center, justify: .Center, style }) { mut v =>
+        glyph(mut v, "icon", icon, size)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+priv fn navigation(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, style: ui.StyleId, move msg: Msg) {
+    if enabled { tool(mut v, key, key, label, 34.0, 20.0, style, move msg); return }
+    let disabled = v.style(ui.Style { opacity: 97.0 / 255.0 })
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: disabled }) { mut v =>
+        glyph(mut v, "icon", key, 20.0)
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, key: str, label: str, shortcut: str, style: ui.StyleId, muted: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, style }) { mut v =>
+        v.label(label)
+        v.space()
+        v.text("shortcut", shortcut, muted)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+priv fn tabs_id() -> ui.Id { ui.key("root").child("frame").child("tabs") }
+
+// The hit target runs to the top edge when maximized. Only the middle
+// 28 DIPs receive the hover background (UpdateButtonBorders).
+priv fn strip_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, size: f32, radius: f32, move msg: Msg) {
+    let hot = v.is_hovered(tabs_id().child(key))
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if hot {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 6.0, w: 28.0, h: 28.0 }, fill: ui.Color.from_rgb(0xffffff, 41.0 / 255.0), radius })
+        }
+        glyph(mut v, "icon", icon, size)
+    }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+priv fn tabs(s: State, mut v: ui.View<Msg>, width: f32) {
+    let active = v.style(ui.Style { bg: .Some(rgb(0x6f161c)), radii: .Some(ui.CornerRadii { tl: 10.0, tr: 10.0 }) })
+    let separator = v.style(ui.Style { radius: 1.0, bg: .Some(rgb(0x6f161c)) })
+    let title = v.style(ui.Style { color: .Some(rgb(0xffffff)), font: ui.Font.sized(13.0, 0u8), text_trim: .Cap })
+    let close_style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ui.Color.from_rgb(0xffffff, 41.0 / 255.0)), pressed_bg: .Some(ui.Color.from_rgb(0xffffff, 36.0 / 255.0)) })
+    let fullscreen = (s.caption_flags & 64) != 0
+    // Visible body = 256 - 2*12. The 18 DIP overlap leaves a 6 DIP gap.
+    // Reserve leading control, new tab button, grab handle and Win32 controls.
+    let available = std.f32.max(38.0, width - 40.0 - 28.0 - 42.0 - (if fullscreen { 0.0 } else { 137.0 }))
+    let count = 1u64 + ((available - 38.0) / 14.0).to_u64()
+    let first = if s.active >= count { s.active - count + 1 } else { 0u64 }
+    let visible = std.num.max(1u64, std.num.min(s.tabs.len(), count))
+    let selected_step = std.num.clamp(available / visible.to_f32(), 38.0, 238.0)
+    let step = std.f32.min(238.0, (available - selected_step) / std.num.max(1u64, visible - 1).to_f32())
+    v.stack("frame", ui.Box { h: .Fixed(40.0) }) { mut v =>
+        if !s.tabs.is_empty() {
+            let x = 28.0 + (s.active - first).to_f32() * step
+            v.row("shape", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: 6.0, bottom: 0.0, right: 0.0 }, align: .End }) { mut v =>
+                glyph(mut v, "left", "footL", 12.0)
+                v.rect("selected", ui.Box { w: .Fixed(selected_step - 6.0), h: .Fixed(34.0), style: active })
+                glyph(mut v, "right", "footR", 12.0)
+            }
+        }
+        v.row("tabs", ui.Box { h: .Fixed(40.0), pad: ui.Insets { left: 6.0, right: 0.0, top: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+            strip_button(mut v, "list", "chevron", "Open tabs", 18.0, 10.0, .Popup(TAB_LIST))
+            v.rect("before", ui.Box.fixed(6.0, 1.0))
+            for i in first..std.num.min(s.tabs.len(), first + count) {
+                let selected = i == s.active
+                let hot = v.hover_within(tabs_id().child("tab$i"))
+                let next_hot = v.hover_within(tabs_id().child("tab${i + 1}"))
+                let w = (if selected { selected_step } else { step }) - 6.0
+                let show_close = selected || w >= 84.0
+                let compact = w < (if selected { 52.0 } else { 32.0 })
+                let padding = if compact { 0.0 } else { 8.0 }
+                v.row("tab$i", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(padding, 0.0) }) { mut v =>
+                    if hot && !selected {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 6.0, w, h: 28.0 }, radius: 10.0, fill: rgb(0x611217) })
+                    }
+                    if !compact || !selected { glyph(mut v, "site", "favicon", std.f32.min(16.0, w)) }
+                    if !compact {
+                        let room = w - 32.0 - (if show_close { 20.0 } else { 0.0 })
+                        if room > 8.0 {
+                            v.rect("pre", ui.Box.fixed(8.0, 1.0))
+                            v.text_box("title", shortened(s.tabs[i], ((room - 8.0) / 7.4).to_u64()), .Fill, .Fixed(16.0), title)
+                        } else { v.space() }
+                        if show_close { v.rect("post", ui.Box.fixed(4.0, 1.0)) }
+                    }
+                    // TabCloseButton::TargetForRect excludes its 6-DIP border for a mouse.
+                    if show_close { tool(mut v, "close", "close", "Close tab", 16.0, 16.0, close_style, .CloseAt(i)) }
+                }
+                v.on_click(.Select(i))
+                v.describe(if selected { ui.SELECTED } else { 0u8 }, s.tabs[i])
+                if !selected && i + 1 != s.active && !hot && !next_hot {
+                    v.rect("l$i", ui.Box.fixed(2.0, 1.0))
+                    v.rect("sep$i", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: separator })
+                    v.rect("r$i", ui.Box.fixed(2.0, 1.0))
+                } else { v.rect("gap$i", ui.Box.fixed(6.0, 1.0)) }
+            }
+            strip_button(mut v, "add", "plus", "New tab (Ctrl+T)", 16.0, 14.0, .New)
+        }
+        if !fullscreen {
+            let top = if (s.caption_flags & 128) != 0 { 0.0 } else { 1.0 }
+            v.row("controls", ui.Box { h: .Fixed(40.0), pad: ui.Insets { top, bottom: 0.0, left: 0.0, right: 0.0 }, justify: .End }) { mut v => caption(mut v, s.caption_flags) }
+        }
+    }
+}
+
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let width = v.width()
-    let size = page_size(width, v.height(), s.panel)
-    let base = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x191820, 1.0)) })
-    let strip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x292832, 1.0)) })
+    let size = page_size(width, v.height(), s.panel, header_height(s))
+    let base = v.style(ui.Style { bg: .Some(rgb(0x570f13)) })
+    let strip = v.style(ui.Style { bg: .Some(rgb(0x6f161c)) })
     let button = ui.Style {
-        pad: ui.Insets.xy(10.0, 7.0), radius: 7.0
-        bg: .Some(ui.Color.from_rgb(0x353440, 1.0))
-        hover_bg: .Some(ui.Color.from_rgb(0x494754, 1.0))
-        color: .Some(ui.Color.from_rgb(0xfaf8fa, 1.0))
+        pad: ui.Insets.xy(10.0, 6.0), radius: 7.0
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x91363b))
+        pressed_bg: .Some(rgb(0xa7434a)), color: .Some(rgb(0xffffff))
+        text_align: .Some(.Left), font: ui.Font.sized(13.0, 0u8)
     }
     let normal = v.style(button)
-    let primary = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xc32649, 1.0)), ..button })
-    let dim = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xbcb9c9, 1.0)) })
-    let field = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x17161e, 1.0)), radius: 8.0, pad: ui.Insets.xy(12.0, 5.0) })
+    let round = v.style(ui.Style { radius: 17.0, pad: ui.Insets.zero(), hover_bg: .Some(ui.Color.from_rgb(0xffffff, 20.0 / 255.0)), ..button })
+    // CustomThemeSupplier::ChooseOmniboxBgBlendTarget + BlendForMinContrast(1.3).
+    let address = v.style(ui.Style { bg: .Some(rgb(0x3c1d21)), radius: 17.0, hover_bg: .Some(rgb(0x44262a)) })
+    let field = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(rgb(0xffffff)), font: ui.Font.sized(14.0, 0u8), pad: ui.Insets.xy(0.0, 4.0) })
+    let muted = v.style(ui.Style { color: .Some(rgb(0xffcecc)), font: ui.Font.sized(12.0, 0u8) })
+    let status = v.style(ui.Style { bg: .Some(rgb(0x570f13)), color: .Some(rgb(0xffffff)), pad: ui.Insets.xy(8.0, 4.0) })
+    let menu = v.style(ui.Style { bg: .Some(rgb(0x64161a)), radius: 13.0, shadow_alpha: 0.35, shadow_blur: 14.0, shadow_dy: 4.0, border_w: 1.0, border: .Some(rgb(0x914046)) })
     let ctrl = ui.Mods { cmd: true }
     v.key(.Char { ch: 'l' }, ctrl, .Focus)
     v.key(.Char { ch: 't' }, ctrl, .New)
     v.key(.Char { ch: 'w' }, ctrl, .Close)
     v.key(.Char { ch: 'r' }, ctrl, .Reload)
     v.key(.Char { ch: 'd' }, ctrl, .Star)
-    v.key(.Char { ch: 'h' }, ctrl, .Show(2))
+    v.key(.Char { ch: 'h' }, ctrl, .Show(HISTORY))
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true, shift: true }, .ToggleBar)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true, shift: true }, .Show(BOOKMARKS))
+    v.key(.F { n: 6 }, ui.Mods {}, .Focus)
+    if s.popup != 0 || s.panel != 0 { v.key(.Escape, ui.Mods {}, .Dismiss) }
     v.key(.Tab, ctrl, .Cycle)
+    v.key(.Tab, ui.Mods { cmd: true, shift: true }, .Previous)
+    for i in 0..std.num.min(8u64, s.tabs.len()) {
+        v.key(.Char { ch: 49u32 + i.to_u32() }, ctrl, .Select(i))
+    }
+    if !s.tabs.is_empty() { v.key(.Char { ch: '9' }, ctrl, .Select(s.tabs.len() - 1)) }
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.F { n: 5 }, ui.Mods {}, .Reload)
     v.col("root", ui.Box { h: .Fill, style: base, gap: 0.0 }) { mut v =>
-        v.row("tabs", ui.Box { h: .Fixed(44.0), pad: ui.Insets.xy(12.0, 0.0), align: .Center, gap: 6.0 }) { mut v =>
-            v.text("brand", "BLOOD", dim)
-            let count = std.num.max(1u64, (std.f32.max(1.0, width - 260.0) / 182.0).to_u64())
-            let first = if s.active >= count { s.active - count + 1 } else { 0u64 }
-            if first > 0 { v.button_styled("prev", "‹", normal, .Select(first - 1)) }
-            for i in first..std.num.min(s.tabs.len(), first + count) {
-                let style = if i == s.active { primary } else { normal }
-                v.button_styled("tab$i", shortened(s.tabs[i], 15), style, .Select(i))
+        tabs(s, mut v, width)
+        v.row("nav", ui.Box { h: .Fixed(46.0), style: strip, pad: ui.Insets.xy(6.0, 6.0), align: .Center, gap: 2.0 }) { mut v =>
+            navigation(mut v, "back", "Back", s.can_back, round, .Back)
+            navigation(mut v, "forward", "Forward", s.can_forward, round, .Forward)
+            if s.loading { tool(mut v, "stop", "stop", "Stop loading", 34.0, 20.0, round, .Send(Action { op: 13 })) }
+            else { tool(mut v, "reload", "reload", "Reload", 34.0, 20.0, round, .Reload) }
+            tool(mut v, "home", "home", "Home", 34.0, 20.0, round, .Home)
+            v.rect("leading", ui.Box.fixed(5.0, 1.0))
+            v.row("omnibox", ui.Box { h: .Fixed(34.0), style: address, align: .Center, pad: ui.Insets { left: 5.0, right: 12.0, top: 0.0, bottom: 0.0 }, gap: 8.0 }) { mut v =>
+                let info = if s.url == "blood://newtab" { "search" } else if s.url.starts_with("https://") { "sliders" } else if s.url.starts_with("http://") { "warning" } else { "http" }
+                tool(mut v, "info", info, "Page information", 24.0, 16.0, round, .Popup(PAGE_INFO))
+                v.text_field("url", "Search DuckDuckGo or enter address", s.address, ui.FieldSpec { style: field, h: .Fixed(28.0) }, |move change| .Edit(move change))
+                v.on_key(.Enter, ui.Mods {}, .Go)
+                v.on_key(.Escape, ui.Mods {}, .Reset)
+                if s.url.starts_with("https://") || s.url.starts_with("http://") {
+                    tool(mut v, "save", if s.starred { "starred" } else { "star" }, "Toggle bookmark", 24.0, 20.0, round, .Star)
+                }
             }
-            if first + count < s.tabs.len() { v.button_styled("next", "›", normal, .Select(first + count)) }
-            v.button_styled("add", "+", normal, .New)
-            v.space()
-            v.button_styled("close", "Close tab", normal, .Close)
+            if s.url != "blood://newtab" { v.button_styled("warning", "No sandbox", normal, .Popup(PAGE_INFO)) }
+            v.rect("trailing", ui.Box.fixed(5.0, 1.0))
+            tool(mut v, "menu", "menu", "Blood menu", 34.0, 20.0, round, .Popup(MENU))
         }
-        v.row("nav", ui.Box { h: .Fixed(50.0), style: strip, pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 6.0 }) { mut v =>
-            v.button_styled("back", "←", normal, .Back)
-            v.button_styled("forward", "→", normal, .Forward)
-            v.button_styled("reload", "Reload", normal, .Reload)
-            v.button_styled("home", "Home", normal, .Home)
-            v.text_field("url", "Address or search", s.address, ui.FieldSpec { style: field }, |move change| .Edit(move change))
-            v.on_key(.Enter, ui.Mods {}, .Go)
-            v.on_key(.Escape, ui.Mods {}, .Reset)
-            v.button_styled("go", "Go", primary, .Go)
-            v.button_styled("save", if s.starred { "Unsave" } else { "Save" }, normal, .Star)
-            v.button_styled("bookmarks", "Bookmarks", normal, .Show(1))
-            v.button_styled("history", "History", normal, .Show(2))
-        }
-        v.row("body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
-            if s.image.is_none() {
-                v.rect("empty", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) })
-            } else {
-                v.image("page", size, s.image)
-                v.on_input(page_input)
+        if s.bar && !s.saved.is_empty() {
+            let bookmark = v.style(ui.Style { radius: 14.0, hover_bg: .Some(ui.Color.from_rgb(0xffffff, 20.0 / 255.0)) })
+            v.row("bookmarks", ui.Box { h: .Fixed(BOOKMARK_BAR), style: strip, pad: ui.Insets { left: 6.0, right: 8.0, top: 0.0, bottom: 6.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                let fit = (std.f32.max(1.0, width - 164.0) / 154.0).to_u64()
+                for i in 0..std.num.min(s.saved.len(), fit) {
+                    let name = s.saved[i].replace("https://", "").replace("http://", "")
+                    v.row("saved$i", ui.Box { w: .Hug, max_w: 150.0, h: .Fixed(28.0), style: bookmark, pad: ui.Insets.xy(6.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
+                        glyph(mut v, "site", "favicon", 16.0)
+                        v.label(shortened(name, 16))
+                    }
+                    v.on_click(.OpenSaved(i))
+                }
+                v.space()
+                v.row("all", ui.Box { w: .Hug, h: .Fixed(28.0), style: bookmark, pad: ui.Insets.xy(6.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
+                    glyph(mut v, "folder", "folder", 20.0)
+                    v.label("All bookmarks")
+                }
+                v.on_click(.Show(BOOKMARKS))
             }
-            if s.panel > 0 {
-                v.scroll("library", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets.all(10.0), gap: 6.0, style: strip }) { mut v =>
-                    if s.entries.is_empty() { v.label("No entries yet") }
-                    for i in 0..s.entries.len() {
-                        v.button_styled("entry$i", shortened(s.entries[i], 26), normal, .Visit(i))
+        }
+        v.stack("body", ui.Box.fill()) { mut v =>
+            v.row("content", ui.Box.fill()) { mut v =>
+                if s.image.is_none() {
+                    v.rect("empty", ui.Box.fixed(size.w, size.h))
+                } else {
+                    v.image("page", size, s.image)
+                    v.on_input(page_input)
+                }
+                if s.panel > 0 {
+                    v.col("library", ui.Box { w: .Fixed(SIDE), h: .Fill, pad: ui.Insets.all(10.0), style: strip }) { mut v =>
+                        v.row("heading", ui.Box { align: .Center, h: .Fixed(36.0) }) { mut v =>
+                            v.label(if s.panel == BOOKMARKS { "Bookmarks" } else { "History" })
+                            v.space()
+                            tool(mut v, "close", "close", "Close panel", 26.0, 16.0, round, .Dismiss)
+                        }
+                        v.scroll("items", ui.Box.fill()) { mut v =>
+                            if s.entries.is_empty() { v.text("none", "No entries yet", muted) }
+                            for i in 0..s.entries.len() {
+                                v.button_box("entry$i", shortened(s.entries[i], 28), .Fill, .Fixed(32.0), normal, .Visit(i))
+                            }
+                        }
                     }
                 }
             }
-        }
-        v.row("status", ui.Box { h: .Fixed(FOOTER), pad: ui.Insets.xy(12.0, 0.0), align: .Center }) { mut v =>
-            v.text("state", "Blood UI   /   ${shortened(s.status, 56)}", dim)
-            v.space()
-            v.text("warning", "Experimental   /   No sandbox", dim)
+            if s.status != "Shared RGBA" && s.status != "PNG" {
+                v.col("status", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.text("message", shortened(s.status, 74), status)
+                }
+            }
+            if s.popup != 0 {
+                let context = s.popup >= PAGE_MENU
+                let left = if context { std.num.clamp(s.menu_x, 0.0, width - 276.0) } else { 7.0 }
+                let top = if context { std.num.clamp(s.menu_y, 0.0, std.f32.max(1.0, size.h - 212.0)) } else { 4.0 }
+                v.row("overlay", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 2.0, bottom: 2.0 }, justify: if s.popup == MENU { .End } else { .Start } }) { mut v =>
+                    v.on_click(.Dismiss)
+                    v.col("popup", ui.Box { w: .Fixed(274.0), max_h: size.h - 8.0, style: menu, pad: ui.Insets.all(8.0) }) { mut v =>
+                        if s.popup == MENU {
+                            menu_item(mut v, "new", "New tab", "Ctrl+T", normal, muted, .New)
+                            menu_item(mut v, "close", "Close tab", "Ctrl+W", normal, muted, .Close)
+                            menu_item(mut v, "history", "History", "Ctrl+H", normal, muted, .Show(HISTORY))
+                            menu_item(mut v, "bookmarks", "Bookmarks", "Ctrl+Shift+O", normal, muted, .Show(BOOKMARKS))
+                            menu_item(mut v, "bar", if s.bar { "Hide bookmarks bar" } else { "Show bookmarks bar" }, "Ctrl+Shift+B", normal, muted, .ToggleBar)
+                            v.button_box("info", "Page information", .Fill, .Fixed(32.0), normal, .Popup(PAGE_INFO))
+                        } else if s.popup == TAB_LIST {
+                            v.scroll("switcher", ui.Box { h: .Fixed(std.f32.min(size.h - 24.0, 32.0 * s.tabs.len().to_f32())) }) { mut v =>
+                                for i in 0..s.tabs.len() {
+                                    v.button_box("switch$i", shortened(s.tabs[i], 27), .Fill, .Fixed(32.0), if i == s.active { strip } else { normal }, .Select(i))
+                                }
+                            }
+                        } else if s.popup == PAGE_MENU {
+                            if !s.link.is_empty() {
+                                menu_item(mut v, "open", "Open link in new tab", "", normal, muted, .OpenLink)
+                                menu_item(mut v, "copy-link", "Copy link address", "", normal, muted, .CopyLink)
+                            }
+                            menu_item(mut v, "back", "Back", "Alt+Left", normal, muted, .Back)
+                            menu_item(mut v, "forward", "Forward", "Alt+Right", normal, muted, .Forward)
+                            menu_item(mut v, "reload", "Reload", "Ctrl+R", normal, muted, .Reload)
+                            menu_item(mut v, "copy", "Copy selection", "Ctrl+C", normal, muted, .Send(Action { op: 27 }))
+                        } else if s.popup == TAB_MENU {
+                            menu_item(mut v, "new", "New tab", "Ctrl+T", normal, muted, .New)
+                            menu_item(mut v, "duplicate", "Duplicate", "", normal, muted, .Duplicate)
+                            menu_item(mut v, "close", "Close tab", "", normal, muted, .CloseAt(s.menu_tab))
+                        } else if s.popup == ADDRESS_MENU {
+                            menu_item(mut v, "copy", "Copy address", "", normal, muted, .CopyAddress)
+                            menu_item(mut v, "paste", "Paste", "Ctrl+V", normal, muted, .PasteAddress)
+                            menu_item(mut v, "select", "Select all", "Ctrl+L", normal, muted, .Focus)
+                        } else {
+                            v.label("Blood Desktop")
+                            v.text("warning", "No sandbox. Use trusted pages only.", muted)
+                            v.text("transport", "Blood UI  ·  ${shortened(s.status, 24)}", muted)
+                            v.button_box("done", "Close", .Fill, .Fixed(32.0), normal, .Dismiss)
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let previous = s.popup
+    s.popup = 0
     match move msg {
         .Edit(change) => { let _ = s.address.apply_change(change) }
-        .Focus => { s.address.select_all(); cmds.focus(ui.key("root").child("nav").child("url")) }
-        .Reset => { s.address.set(s.url); cmds.focus(ui.Id.none()) }
+        .Focus => { s.address.select_all(); cmds.focus(ui.key("root").child("nav").child("omnibox").child("url")) }
+        .Reset => { s.address.set(if s.url == "blood://newtab" { "" } else { s.url }); cmds.focus(ui.Id.none()) }
         .Go => { s.queue.push(Action { op: 7, text: s.address.value.clone() }); cmds.focus(ui.Id.none()) }
         .New => s.queue.push(Action { op: 1 })
-        .Select(i) => s.queue.push(Action { op: 2, arg: i })
+        .Select(i) => if i != s.active { s.queue.push(Action { op: 2, arg: i }) }
         .Close => s.queue.push(Action { op: 3, arg: s.active })
-        .Cycle => if !s.tabs.is_empty() { s.queue.push(Action { op: 2, arg: (s.active + 1) % s.tabs.len() }) }
+        .CloseAt(i) => s.queue.push(Action { op: 3, arg: i })
+        .OpenLink => s.queue.push(Action { op: 10, text: s.link.clone() })
+        .CopyLink => s.queue.push(Action { op: 29, text: s.link.clone() })
+        .CopyAddress => s.queue.push(Action { op: 29, text: s.address.value.clone() })
+        .PasteAddress => {
+            cmds.focus(ui.key("root").child("nav").child("omnibox").child("url"))
+            s.queue.push(Action { op: 30 })
+        }
+        .Duplicate => s.queue.push(Action { op: 12, arg: s.menu_tab })
+        .Popup(id) => if previous != id { s.popup = id }
+        .Dismiss => if previous == 0 { s.panel = 0 }
+        .ToggleBar => s.bar = !s.bar
+        .OpenSaved(i) => if i < s.saved.len() { s.queue.push(Action { op: 7, text: s.saved[i].clone() }) }
+        .Cycle => if s.tabs.len() > 1 { s.queue.push(Action { op: 2, arg: (s.active + 1) % s.tabs.len() }) }
+        .Previous => if s.tabs.len() > 1 { s.queue.push(Action { op: 2, arg: (s.active + s.tabs.len() - 1) % s.tabs.len() }) }
         .Back => s.queue.push(Action { op: 4 })
         .Forward => s.queue.push(Action { op: 5 })
         .Reload => s.queue.push(Action { op: 6 })
-        .Star => s.queue.push(Action { op: 8 })
+        .Star => { s.saved.clear(); s.queue.push(Action { op: 8 }) }
         .Home => s.queue.push(Action { op: 9 })
         .Show(panel) => {
             s.panel = if s.panel == panel { 0 } else { panel }
@@ -228,14 +472,27 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     let url = label(0, 0, mut scratch)
     let active = Controller.value(1)
     if s.url != url || s.active != active {
+        s.popup = 0
         s.url = move url
-        s.address.set(s.url)
+        s.address.set(if s.url == "blood://newtab" { "" } else { s.url })
         s.active = active
+    }
+    if Controller.value(11) != 0 {
+        s.link = label(7, 0, mut scratch)
+        s.popup = PAGE_MENU
     }
     s.tabs.clear()
     for i in 0..Controller.value(0) { s.tabs.push(label(1, i, mut scratch)) }
     s.status = label(2, 0, mut scratch)
     s.starred = Controller.value(5) != 0
+    s.can_back = Controller.value(12) != 0
+    s.can_forward = Controller.value(13) != 0
+    s.loading = Controller.value(14) != 0
+    let bookmarks = std.num.min(Controller.value(6), 25u64)
+    if s.saved.len() != bookmarks {
+        s.saved.clear()
+        for i in 0..bookmarks { s.saved.push(label(3, i, mut scratch)) }
+    }
     s.entries.clear()
     if s.panel > 0 {
         for i in 0..std.num.min(Controller.value(5 + s.panel), 200u64) {
@@ -259,10 +516,75 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     true
 }
 
+priv fn hit(scene: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32) -> bool {
+    let r = scene.rect_of(id) ?? return false
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+// Hit-test against the last presented Blood layout, including DPI-independent
+// panel and bookmark offsets. Captured releases also reach the page outside it.
+priv fn extra_button(mut s: State, scene: ui.Scene<Msg>, event: u64) {
+    let kind = event & 255
+    if kind == 5 {
+        for bit in [2u64, 4u64] {
+            if (s.page_buttons & bit) != 0 { s.queue.push(Action { op: 21, arg: bit, x: -1.0, y: -1.0 }) }
+        }
+        s.page_buttons = 0
+        s.pressed_tab = .None
+        return
+    }
+    let down = kind == 1 || kind == 3
+    let bit: u64 = if kind <= 2 { 2 } else { 4 }
+    let mods = (event >> 8) & 15
+    let x = ((event >> 16) & 65535).to_f32() - 32768.0
+    let y = ((event >> 32) & 65535).to_f32() - 32768.0
+    let root = ui.key("root")
+    let page = root.child("body").child("content").child("page")
+    if down {
+        s.pressed_tab = .None
+        if s.popup != 0 { s.popup = 0; return }
+        if hit(scene, page, x, y) { s.page_buttons = s.page_buttons | bit }
+        else {
+            for i in 0..s.tabs.len() {
+                if hit(scene, tabs_id().child("tab$i"), x, y) {
+                    s.pressed_tab = .Some(i)
+                    return
+                }
+            }
+            if bit == 2 && hit(scene, root.child("nav").child("omnibox"), x, y) {
+                s.menu_x = x
+                s.menu_y = 0.0
+                s.popup = ADDRESS_MENU
+            }
+            return
+        }
+    } else if (s.page_buttons & bit) == 0 {
+        if s.pressed_tab is .Some(i) {
+            if hit(scene, tabs_id().child("tab$i"), x, y) {
+                if bit == 4 { s.queue.push(Action { op: 3, arg: i }) }
+                else {
+                    s.menu_tab = i
+                    s.menu_x = x
+                    s.menu_y = 0.0
+                    s.popup = TAB_MENU
+                }
+            }
+        }
+        s.pressed_tab = .None
+        return
+    }
+    if !down { s.page_buttons = s.page_buttons - bit }
+    let r = scene.rect_of(page) ?? return
+    if bit == 2 { s.menu_x = x; s.menu_y = y - r.y }
+    s.queue.push(Action { op: if down { 20 } else { 21 }, arg: bit, x: x - r.x, y: y - r.y, mods })
+}
+
 priv fn run() -> u8 needs { Controller, ui.WindowHost } {
-    let window = ui.Window.open(1120.0, 760.0, "Blood Desktop", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let window = ui.Window.open(1120.0, 760.0, "Blood Desktop", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: true })
     if !window.is_open() { return 2u8 }
     defer { window.close() }
+    if Controller.attach() == 0 { return 6u8 }
+    let _ = window.set_visible(true)
     let _ = window.set_min_size(720.0, 360.0)
     let test_mode = Controller.start() != 0
     defer { Controller.stop() }
@@ -277,16 +599,37 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     let start = std.perf.now_ns()
     scene.input_with(mut s, .Tick { now_ns: start }, draw, on)
     loop {
+        let drag = if scene.rect_of(tabs_id().child("add")) is .Some(r) { (r.x + r.w).to_u64() } else { 0u64 }
+        let flags = Controller.frame_state(drag)
+        if flags != s.caption_flags {
+            if (flags >> 16) != (s.caption_flags >> 16) && !load_symbols(mut window, flags >> 16) { return 7u8 }
+            s.caption_flags = flags
+            scene.invalidate()
+        }
+        loop {
+            let event = Controller.button()
+            if event == 0 { break }
+            extra_button(mut s, scene, event)
+            scene.invalidate()
+        }
+        let paste = false
         for a in s.queue {
             if a.op == 28 {
                 if window.clipboard_read() is .Some(t) { Controller.action(24, 0, 0.0, 0.0, 0.0, 0.0, 0, t) }
+            } else if a.op == 29 {
+                let _ = window.clipboard_write(a.text)
+            } else if a.op == 30 {
+                paste = true
             } else {
                 Controller.action(a.op, a.arg, a.x, a.y, a.dx, a.dy, a.mods, a.text)
             }
         }
         s.queue.clear()
+        if paste && window.clipboard_read() is .Some(text) {
+            scene.input_with(mut s, .Commit { text: move text }, draw, on)
+        }
         let vp = scene.vp()
-        let size = page_size(vp.w, vp.h, s.panel)
+        let size = page_size(vp.w, vp.h, s.panel, header_height(s))
         let result = Controller.poll(size.w.to_u64(), size.h.to_u64())
         if result == 2 { break }
         if result == 1 {
@@ -304,10 +647,11 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
                 return (10u64 + phase).to_u8()
             }
             if phase == 0 && !s.image.is_none() && s.url.starts_with("data:") {
-                scene.input_with(mut s, .Down { x: 60.0, y: HEADER + 30.0 }, draw, on)
-                scene.input_with(mut s, .Up { x: 60.0, y: HEADER + 30.0 }, draw, on)
+                let point = header_height(s) + 30.0
+                scene.input_with(mut s, .Down { x: 60.0, y: point }, draw, on)
+                scene.input_with(mut s, .Up { x: 60.0, y: point }, draw, on)
                 scene.input_with(mut s, .Commit { text: "Blood" }, draw, on)
-                scene.input_with(mut s, .Wheel { x: 60.0, y: HEADER + 30.0, dy: 180.0 }, draw, on)
+                scene.input_with(mut s, .Wheel { x: 60.0, y: point, dy: 180.0 }, draw, on)
                 s.queue.push(Action { op: 90 })
                 phase = 1
             } else if phase == 1 && Controller.value(8) == 1 {
@@ -342,7 +686,98 @@ pub fn main() -> u8 {
 }
 
 test "library and frame dimensions" {
-    let size = page_size(1120.0, 760.0, 1)
-    assert size.w == 840.0 && size.h == 638.0
-    assert page_size(1320.0, 900.0, 0).w == 1320.0
+    let size = page_size(1120.0, 760.0, 1, HEADER)
+    assert size.w == 840.0 && size.h == 674.0
+    assert page_size(1320.0, 900.0, 0, HEADER + BOOKMARK_BAR).h == 780.0
+}
+
+test "Windows frame geometry at standard tab widths" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["First", "Second"], active: 1 }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let root = ui.key("root")
+    let selected = scene.rect_of(root.child("frame").child("shape").child("selected")) ?? empty
+    assert selected.x == 278.0 && selected.w == 232.0 && selected.y == 6.0 && selected.h == 34.0
+    let add = scene.rect_of(tabs_id().child("add")) ?? empty
+    assert add.x == 516.0 && add.w == 28.0
+    let caption = scene.rect_of(root.child("frame").child("controls").child("caption1")) ?? empty
+    assert caption.x == 983.0 && caption.w == 45.0 && caption.y == 1.0 && caption.h == 39.0
+    let favicon = scene.rect_of(tabs_id().child("tab1").child("site")) ?? empty
+    assert favicon.x == 286.0 && favicon.y == 12.0 && favicon.w == 16.0
+    let close = scene.rect_of(tabs_id().child("tab1").child("close").child("icon")) ?? empty
+    assert close.x == 486.0 && close.y == 12.0 && close.w == 16.0
+    let nav = root.child("nav")
+    let back = scene.rect_of(nav.child("back")) ?? empty
+    assert back.x == 6.0 && back.y == 46.0 && back.h == 34.0 && back.w == 34.0
+    let address = scene.rect_of(nav.child("omnibox")) ?? empty
+    assert address.x == 157.0 && address.y == 46.0 && address.h == 34.0
+}
+
+test "middle tab close and right tab menu target the pressed tab" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["First", "Second"] }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let point = (32768u64 + 320) << 16 | ((32768u64 + 20) << 32)
+    extra_button(mut s, scene, point | 3)
+    extra_button(mut s, scene, point | 4)
+    assert s.queue.len() == 1 && s.queue[0].op == 3 && s.queue[0].arg == 1
+    extra_button(mut s, scene, point | 1)
+    extra_button(mut s, scene, point | 2)
+    assert s.popup == TAB_MENU && s.menu_tab == 1
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, ui.key("root").child("body").child("overlay").child("popup").child("duplicate"))
+    assert s.queue.len() == 2 && s.queue[1].op == 12 && s.queue[1].arg == 1
+}
+
+priv fn press(mut scene: ui.Scene<Msg>, mut s: State, id: ui.Id) {
+    let r = scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+}
+
+test "tab close, menu and bookmarks route to their own controls" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 720.0, 480.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["First", "Second"], active: 1, saved: ["https://example.com/"] }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, tabs_id().child("tab0").child("close"))
+    assert s.queue.len() == 1 && s.queue[0].op == 3 && s.queue[0].arg == 0
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, root.child("nav").child("menu"))
+    assert s.popup == 1
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, root.child("body").child("overlay").child("popup").child("history"))
+    assert s.popup == 0 && s.panel == 2
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let r = scene.rect_of(root.child("body").child("content").child("empty")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert r.w == 440.0 && r.y == HEADER + BOOKMARK_BAR
+    press(mut scene, mut s, root.child("bookmarks").child("saved0"))
+    assert s.queue[s.queue.len() - 1].text == "https://example.com/"
+}
+
+test "tab list exposes tabs outside the visible strip at minimum width" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 720.0, 360.0)
+    scene.prefer(.Instant)
+    let s = State { active: 39 }
+    for i in 0..40 { s.tabs.push("Page $i") }
+    let root = ui.key("root")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert scene.rect_of(tabs_id().child("tab0")) is .None
+    assert scene.rect_of(tabs_id().child("tab39")) is .Some(_)
+    press(mut scene, mut s, tabs_id().child("list"))
+    assert s.popup == TAB_LIST
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut scene, mut s, root.child("body").child("overlay").child("popup").child("switcher").child("switch0"))
+    assert s.popup == 0 && s.queue.len() == 1 && s.queue[0].op == 2 && s.queue[0].arg == 0
 }

@@ -8,13 +8,22 @@ The default window, controls, keyboard routing and page texture use Blood `pkg/u
 
 ## Controls
 
+The tab strip, toolbar and new tab page use the palette from Attacktive's [Spicy Red 1.2.0](https://github.com/Attacktive/Spicy-Red-Theme) (MIT). Blood draws the controls directly. No extension installation is needed. Use the chevron to switch between all open tabs, the star to bookmark a web page, and the three-dot menu for bookmarks, history and page information.
+
+Right-click a tab to duplicate or close it, the address field to copy, paste or select all, or the page for navigation and selection actions. On a web link you can also copy its address or open it in a background tab. Middle-click a link to open a background tab, or a tab to close it. Pages receive `contextmenu` and `auxclick` and can cancel the corresponding default action.
+
+Drag the empty space beside the tabs to move the window. Double-click it to maximize or restore. F11 toggles fullscreen.
+
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+L | Select the address bar. Press Enter to open an HTTP(S) URL or send a search to DuckDuckGo. Bare domains default to HTTPS. |
+| Ctrl+L or F6 | Select the address bar. Press Enter to open an HTTP(S) URL or send a search to DuckDuckGo. Bare domains default to HTTPS. |
 | Ctrl+T / Ctrl+Tab / Ctrl+W | Open, switch or close tabs. Closing the last tab exits. |
+| Ctrl+Shift+Tab / Ctrl+1–8 / Ctrl+9 | Go to the previous tab, a numbered tab or the last tab. |
 | Alt+Left / Alt+Right | Back / forward |
 | Ctrl+R or F5 | Reload |
 | Ctrl+D | Toggle the bookmark for the current web address. Open Bookmarks to view saved URLs. |
+| Ctrl+Shift+B | Show or hide the bookmarks bar. The bar is hidden when empty. |
+| Ctrl+Shift+O | Toggle the bookmarks panel. |
 | Ctrl+H | Open the last 200 distinct web addresses seen in this session. |
 
 Bookmarks are plain text in `%LOCALAPPDATA%\BloodDesktop\bookmarks.json`. Session history lives in memory. The new tab page is embedded HTML rendered by Blood. The engine starts with a random bearer token on a loopback port and stays running for the window's lifetime. Each tab uses a page process. Windows Job Objects clean up the engine and its workers when the desktop process exits.
@@ -23,9 +32,13 @@ Authenticated CDP blocks requests to private networks by default. For local deve
 
 ## Rendering
 
+The [Windows frame reference](chromium-frame.md) traces measurements to Chromium 159.0.8154.113, with its default horizontal tabs, non-touch controls and left-to-right layout. The [icon manifest](https://github.com/notBlubbll/blood-browser-windows/blob/main/desktop/chromium/icons/sources.json) records the source files. Blood uses the default favicon for all tabs. The page-info symbol follows the URL scheme and does not attest to certificate validity.
+
+Differences remain: Blood draws its own text, menus, panels, focus and hover effects. It keeps Home visible and shows a sandbox warning on external pages. The new tab page uses Blood branding, DuckDuckGo and fixed shortcuts. Chrome profiles, extensions, tab groups, tab dragging, hover cards and split tabs are unavailable. The egui fallback has a separate layout.
+
 The Windows port adds an optional `bloodSurface` parameter to `Page.startScreencast` with `format: "png"`. The shell creates a new 64 MiB pagefile-backed `Local\BloodFrame-<key>` mapping for the active tab. The key is 32 random lowercase hexadecimal characters. Blood copies top-down, premultiplied RGBA8 pixels there and sends `Blood.frame` over CDP with the key, width, height and frame number. The shell copies `width × height × 4` bytes before sending `Page.screencastFrameAck`. One frame can be outstanding. Each viewport dimension is capped at 4096.
 
-Shared mode skips PNG encoding, Base64 and image transport over the socket. It still uses CPU rasterization, a memory copy and a GPU upload. A 16 ms minimum capture interval is a scheduling limit; achieved frame rate depends on page work. Canvas changes can take up to the engine's 250 ms recheck interval to be noticed. The status bar shows the active transport. If the mapping is unavailable the engine sends a standard PNG frame. Set `BLOOD_DESKTOP_PNG=1` to force that path. Ordinary CDP clients need no changes.
+Shared mode skips PNG encoding, Base64 and image transport over the socket. It still uses CPU rasterization, a memory copy and a GPU upload. A 16 ms minimum capture interval is a scheduling limit; achieved frame rate depends on page work. Canvas changes can take up to the engine's 250 ms recheck interval to be noticed. Open Page information to see the active transport. If the mapping is unavailable the engine sends a standard PNG frame. Set `BLOOD_DESKTOP_PNG=1` to force that path. Ordinary CDP clients need no changes.
 
 ## Build and verify
 
@@ -37,13 +50,17 @@ pwsh -File scripts/build-desktop.ps1 -EngineDir out\candidate -Smoke
 
 The script checks the engine checksum, builds the controller and both shells, runs Rust and Blood unit tests, and packages `out\blood-desktop-windows-x64.zip`. `-Smoke` requires an interactive desktop. The Blood UI test exercises page input, opening a tab, the address field and Back, then saves `out\blood-ui-smoke.png`. The egui run also checks switching and closing tabs and navigation history. See `out\desktop-smoke.txt` and `out\desktop-smoke.png`. Set `BB_SMOKE_WEB=1` for the optional egui HTTPS check. To exercise PNG fallback, set `BLOOD_DESKTOP_PNG=1` and run either executable with `--smoke` in a writable directory.
 
-With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to test Win32 input. It starts an ephemeral loopback fixture, enables private networks only for the test process and sends mouse and keyboard messages directly to that process's window. It checks navigation through a page click and the address field, then closes the test window.
+With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to test Win32 input. It starts an ephemeral loopback fixture, uses a temporary bookmarks file, enables private networks only for the test process and sends mouse and keyboard messages directly to that process's window. It checks a page click, the address field, Back, Forward and the bookmarks bar, then closes the test window.
+
+`python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands and fullscreen. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size.
+
+The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Material Symbols licenses in `Desktop-dependencies.txt`. To reproduce the masks, install `skia-python==144.1` and `numpy`, then run `python scripts/chromium-icons.py --check` from the repository root. Omit `--check` to regenerate. The script uses the checked-in source assets and needs no network. At a custom display scale the window uses the nearest available mask.
 
 ## Blood UI on Windows
 
 [Blood 0.0.21 `pkg/ui`](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui) includes an experimental [Win32, Direct3D 12 and DirectWrite backend](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui/win). A native window opened on Windows 10 with a GTX 1080. The separate `tests/blood-ui` probe passed two opaque 640×400 Blood Browser captures through the same `Window.upload_external` slot, drew them with `View.image` offscreen and verified BGRA samples after each upload.
 
-The [D3D12 upload implementation](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/ui/win/d3d12_win.c#L837-L910) allocates a fresh texture and waits for GPU idle before and after each copy. The shell skips uploads until a new page frame arrives. The Win32 host omits middle and right mouse button events, so the Blood shell currently supports left-click and wheel input. Use the egui shell for additional pointer buttons.
+The [D3D12 upload implementation](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/ui/win/d3d12_win.c#L837-L910) allocates a fresh texture and waits for GPU idle before and after each copy. The shell skips page uploads until a new frame arrives. `desktop/ui/buttons.c` subclasses the existing window to supply right and middle button events and Windows title bar hit testing. The pinned UI package stays unchanged.
 
 To reproduce the offscreen check, prepare `work/source` and build the desktop bundle first. With Blood 0.0.21, Clang, LLD and Node.js installed, use an x64 Visual Studio Developer PowerShell from the repository root:
 
@@ -58,5 +75,3 @@ node tests/blood-ui/run.mjs
 ```
 
 Only this test uses intermediate PNG and RGBA files. It checks pixel presentation independently of the live CDP transport and is not a frame-rate benchmark.
-
-Of the [community graphics packages](https://useblood.dev/category/graphics/), `blood-icons` could supply toolbar art. `bgpu` offers lower-level GPU primitives, `blood-graphics` draws into a software framebuffer, and `blood-webgl` targets WebGL2. These would duplicate work already handled by the browser or the window toolkit. None is a dependency of the desktop build.
