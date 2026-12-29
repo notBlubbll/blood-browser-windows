@@ -31,6 +31,8 @@ try {
     Copy-Item "$BloodHome\THIRD-PARTY-NOTICES.md" "$target\Blood-THIRD-PARTY-NOTICES.md" -Force
     Copy-Item "$BloodHome\UNICODE-LICENSE.txt" "$target\Blood-UNICODE-LICENSE.txt" -Force
     $notices = [Text.StringBuilder]::new()
+    [void]$notices.AppendLine([IO.File]::ReadAllText("$root\desktop\Spicy-Red-LICENSE.txt"))
+    [void]$notices.AppendLine()
     $texts = @{}
     foreach ($dep in $meta.packages) {
         if (!$dep.source) { continue }

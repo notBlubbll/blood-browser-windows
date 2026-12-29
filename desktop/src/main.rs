@@ -8,9 +8,9 @@ use browser::{destination, home, Browser};
 use eframe::egui::*;
 use serde_json::json;
 
-const BAR: Color32 = Color32::from_rgb(39, 38, 47);
-const DARK: Color32 = Color32::from_rgb(26, 25, 32);
-const ACCENT: Color32 = Color32::from_rgb(245, 88, 116);
+const BAR: Color32 = Color32::from_rgb(111, 22, 28);
+const DARK: Color32 = Color32::from_rgb(87, 15, 19);
+const ACCENT: Color32 = Color32::from_rgb(255, 195, 199);
 
 fn main() -> eframe::Result {
     let test = std::env::args().nth(1).as_deref() == Some("--smoke");
@@ -36,10 +36,10 @@ fn main() -> eframe::Result {
             let ctx = &cc.egui_ctx;
             ctx.set_visuals(Visuals::dark());
             ctx.style_mut(|s| {
-                s.visuals.selection.bg_fill = Color32::from_rgb(140, 46, 74);
+                s.visuals.selection.bg_fill = Color32::from_rgb(153, 55, 62);
                 s.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
                 s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-                s.visuals.override_text_color = Some(Color32::from_rgb(235, 232, 240));
+                s.visuals.override_text_color = Some(Color32::WHITE);
                 s.spacing.item_spacing = vec2(5., 4.);
             });
             let wake = ctx.clone();
@@ -341,7 +341,7 @@ impl Desktop {
                 .font(FontId::proportional(15.))
                 .desired_width(w - 26.)
                 .margin(Margin::symmetric(12, 7))
-                .background_color(DARK)
+                .background_color(Color32::from_rgb(75, 16, 21))
                 .show(ui);
             if self.focus || field.response.gained_focus() {
                 self.focus = false;

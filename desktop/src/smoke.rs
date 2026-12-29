@@ -152,12 +152,23 @@ impl Test {
                         .unwrap()
                         .write_image_data(&bytes)
                         .unwrap();
+                    // The new tab logo is white; the shortcut tiles are red.
+                    // Require the themed page background as well as the tiles.
                     let brand = img
                         .pixels
                         .iter()
                         .filter(|c| c.r() > 160 && c.g() < 65 && c.b() < 100)
                         .count();
-                    if brand < 300 {
+                    let frame = img
+                        .pixels
+                        .iter()
+                        .filter(|c| {
+                            c.r().abs_diff(87) < 6
+                                && c.g().abs_diff(15) < 6
+                                && c.b().abs_diff(19) < 6
+                        })
+                        .count();
+                    if brand < 300 || frame < img.pixels.len() / 4 {
                         self.phase = 11;
                         self.frames = 0;
                         return;
@@ -181,7 +192,7 @@ impl Test {
     }
     fn pass(&mut self, ctx: &Context, b: &Browser) {
         let report = format!(
-            "PASS {}: click, typing, scroll, {} frames, tab creation, switching, close, history back/forward and rendered logo; final check {}",
+            "PASS {}: click, typing, scroll, {} frames, tab creation, switching, close, history back/forward and themed new tab; final check {}",
             self.mode, b.frames, b.check
         );
         fs::write("desktop-smoke.txt", report).unwrap();

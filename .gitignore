@@ -1,6 +1,7 @@
 /upstream/
 /work/
 /out/
+/.opencode-findings/
 /desktop/target/
 /desktop/ui/.blood/
 /desktop/ui/lib/
