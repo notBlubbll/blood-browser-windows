@@ -59,8 +59,18 @@ try {
   await drag(loader, 400);
   assert.equal((await scrolled).bars[0].metrics[9], 400);
   assert.equal(await page.evaluate(() => scrollY), 400);
+  const styled = nextBars();
+  await page.evaluate(() => {
+    document.documentElement.style.cssText = 'scrollbar-color:#776633 #22aaee;color-scheme:dark';
+  });
+  const [bar] = (await styled).bars;
+  assert.equal(bar.dark,true);
+  assert.equal(bar.colors,true);
+  assert.equal(bar.thumb,0xff776633);
+  assert.equal(bar.track,0xff22aaee);
   await cdp.send('Page.stopScreencast');
   await drag(loader, 0);
+  await page.evaluate(() => document.documentElement.style.cssText = '');
   await page.evaluate(() => document.body.style.width = '637px');
   assert.deepEqual(await size(), [640,400,622,382]);
   await page.evaluate(() => document.documentElement.style.scrollbarWidth = 'thin');
@@ -100,7 +110,7 @@ try {
   await page.evaluate(() => addEventListener('keydown', e => e.preventDefault()));
   await page.keyboard.press('End');
   assert.equal(await page.evaluate(() => scrollY), 0);
-  console.log('PASS: headless, desktop, cross-axis, thin, none, hidden, overlay, keyboard and cancellation');
+  console.log('PASS: headless, desktop, geometry events, loader guard, colors, nested gutters, CSS visibility, overlay, keyboard and cancellation');
 } finally {
   clearTimeout(timer);
   browser?.disconnect();
