@@ -849,6 +849,28 @@ test "resize keeps the page, toolbar, tabs and window controls inside the client
     }
 }
 
+test "scrollbar paint keeps page pointer capture and local coordinates" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
+    scene.prefer(.Instant)
+    let s = State { tabs: ["Page"], image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }),
+        bitmap: ui.Size { w: 1120.0, h: 674.0 } }
+    let track = ui.Rect { x: 1105.0, y: 0.0, w: 15.0, h: 674.0 }
+    s.scrollbars.push(ui.PaintRect { at: track, fill: rgb(0xfcfcfc) })
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let page = ui.key("root").child("body").child("content").child("page")
+    let r = scene.rect_of(page.child("scrollbars")) ?? track
+    assert r.w == 1120.0 && r.y == HEADER && r.h == 674.0
+    scene.input_with(mut s, .Down { x: 1112.0, y: HEADER + 55.0 }, draw, on)
+    assert s.queue.len() > 0
+    let down = s.queue[s.queue.len()-1]
+    assert down.op == 20 && down.x == 1112.0 && down.y == 55.0
+    scene.input_with(mut s, .Up { x: 1112.0, y: HEADER - 12.0 }, draw, on)
+    let released = false
+    for a in s.queue { if a.op == 21 && a.y == -12.0 { released = true } }
+    assert released
+}
+
 test "middle tab close and right tab menu target the pressed tab" {
     let sh = ui.FakeShell {}
     let scene = ui.Scene.open<Msg>(256, 1120.0, 760.0)
