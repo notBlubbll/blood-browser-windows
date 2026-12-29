@@ -252,7 +252,7 @@ index f9908a1..d49d6cb 100644
 +    let s = if node == 0 { Scroller.Viewport } else { Scroller.Box(n) }
 +    let pos = scroll_offset(h,s)
 +    if vertical { pos.y = value } else { pos.x = value }
-+    let _ = scroll_to(mut h,s,pos)
++    if scroll_to(mut h,s,pos) && h.view.scripts.realm != NO_SLOT { h.request_frame(0.0) }
 +}
 +
  pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {

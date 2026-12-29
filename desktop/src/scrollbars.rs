@@ -11,6 +11,49 @@ const INITIAL_DELAY: Duration = Duration::from_millis(250);
 const REPEAT: Duration = Duration::from_millis(50);
 const FADE_DELAY: Duration = Duration::from_millis(750);
 const FADE: Duration = Duration::from_millis(100);
+const THINNING: Duration = Duration::from_millis(100);
+
+// Each axis expands independently, even though both share one fade timer.
+// Chromium clamps an interrupted animation to the current thickness until
+// the new linear ramp catches up (SingleScrollbarAnimationControllerThinning).
+#[derive(Clone, Copy, Default)]
+struct Expansion {
+    amount: f32,
+    growing: bool,
+    since: Option<Instant>,
+}
+
+impl Expansion {
+    fn advance(&mut self, now: Instant, grow: bool, captured: bool) -> bool {
+        if captured {
+            let changed = self.amount != 1.;
+            *self = Self {
+                amount: 1.,
+                growing: true,
+                since: None,
+            };
+            return changed;
+        }
+        if grow != self.growing {
+            self.growing = grow;
+            self.since = Some(now);
+        }
+        let Some(start) = self.since else {
+            return false;
+        };
+        let t =
+            (now.saturating_duration_since(start).as_secs_f32() / THINNING.as_secs_f32()).min(1.);
+        self.amount = if grow {
+            self.amount.max(t)
+        } else {
+            self.amount.min(1. - t)
+        };
+        if t >= 1. {
+            self.since = None;
+        }
+        true
+    }
+}
 
 fn dynamic_scrollbars() -> bool {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -167,7 +210,9 @@ enum Part {
 #[derive(Clone, Copy)]
 struct Bar {
     id: Id,
+    expansion: Expansion,
     start: f32,
+    cross_start: f32,
     cross: f32,
     length: f32,
     thickness: f32,
@@ -295,6 +340,7 @@ impl Bar {
         } else {
             (0xff8b8b8b, 0xff636363, 0xfffcfcfc, 0x72000000)
         };
+        let expansion = if overlay { self.expansion.amount } else { 1. };
         let minimal = overlay && hover.is_none() && down.is_none();
         let colors = self.colors.filter(|_| system.is_none());
         let ink = |part| {
@@ -307,22 +353,30 @@ impl Bar {
                 }
             } else if hot {
                 active
-            } else if minimal {
+            } else if minimal && part == Part::Thumb {
                 idle
             } else {
                 normal
             };
-            opacity(foreground, alpha)
+            opacity(
+                foreground,
+                if part == Part::Thumb {
+                    alpha
+                } else {
+                    alpha * expansion
+                },
+            )
         };
-        if !minimal {
+        if expansion > 0. {
             let inset = if overlay { 1. } else { 0. };
-            let bg = opacity(colors.map_or(track, |colors| colors.1), alpha);
+            let track_alpha = alpha * expansion;
+            let bg = opacity(colors.map_or(track, |colors| colors.1), track_alpha);
             let width = self.thickness - 2. * inset;
             let border = if system.is_some() {
                 fill(
                     out,
                     self.rect(inset, inset, self.length - 2. * inset, width),
-                    opacity(normal, alpha),
+                    opacity(normal, track_alpha),
                     if overlay { width / 2. } else { 0. },
                 );
                 1.
@@ -355,7 +409,7 @@ impl Bar {
                 } else {
                     opacity(
                         system.map_or_else(|| colors.map_or(normal, |c| c.0), |c| c.disabled),
-                        alpha,
+                        track_alpha,
                     )
                 };
                 self.arrow(out, forward, enabled && down == Some(part), color, inset);
@@ -366,7 +420,7 @@ impl Bar {
         }
         let (at, len) = self.thumb();
         let full = self.thickness.min(if self.thin { 6. } else { 9. });
-        let width = if minimal { (full * 0.4).ceil() } else { full };
+        let width = (full * (0.4 + 0.6 * expansion)).ceil().min(full);
         fill(
             out,
             self.rect(at, (self.thickness + full) / 2. - width, len, width),
@@ -414,11 +468,13 @@ impl Bar {
             0.
         };
         Some(Self {
+            expansion: Expansion::default(),
             id: Id {
                 node: v["node"].as_u64()?.try_into().ok()?,
                 vertical,
             },
             start: a[i],
+            cross_start: a[j],
             cross: a[j] + a[j + 2] - thickness,
             length,
             thickness,
@@ -565,16 +621,18 @@ impl Scrollbars {
         if let Some(list) = data["bars"].as_array() {
             for entry in list.iter().take(64) {
                 for vertical in [true, false] {
-                    if let Some(b) = Bar::parse(entry, vertical) {
-                        if self.overlay
-                            && !previous.iter().any(|old| {
-                                old.id == b.id
-                                    && old.offset == b.offset
-                                    && old.page == b.page
-                                    && old.range == b.range
-                            })
-                        {
-                            self.flashes.insert(b.id.node, Instant::now());
+                    if let Some(mut b) = Bar::parse(entry, vertical) {
+                        if self.overlay {
+                            if b.range <= 0. {
+                                continue;
+                            }
+                            if let Some(old) = previous.iter().find(|old| old.id == b.id) {
+                                b.expansion = old.expansion;
+                                // Compare real positions, independent of the RTL range.
+                                if old.offset + old.min != b.offset + b.min || old.page != b.page {
+                                    self.flashes.insert(b.id.node, Instant::now());
+                                }
+                            }
                         }
                         self.bars.push(b);
                     }
@@ -606,6 +664,23 @@ impl Scrollbars {
         self.pointer = (!matches!(op, 31 | 32)).then_some(xy);
         let hit = self.hit();
         self.redraw |= previous != hit;
+        if self.overlay && op == 22 {
+            // Mouse movement can defer a pending fade on a visible scrollport.
+            // A hidden overlay never intercepts input or wakes on proximity.
+            let now = Instant::now();
+            for b in &self.bars {
+                let cross = xy[(!b.id.vertical) as usize];
+                if (0. ..b.length + b.corner).contains(&b.along(xy))
+                    && (b.cross_start..b.cross + b.thickness).contains(&cross)
+                {
+                    if let Some(last) = self.flashes.get_mut(&b.id.node) {
+                        if now.saturating_duration_since(*last) < FADE_DELAY {
+                            *last = now;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(press) = self.press {
             if op == 21 || op == 32 {
                 self.press = None;
@@ -680,6 +755,21 @@ impl Scrollbars {
                 self.redraw |= elapsed >= FADE_DELAY;
                 elapsed < FADE_DELAY + FADE
             });
+            for b in &mut self.bars {
+                if !self.flashes.contains_key(&b.id.node) {
+                    b.expansion = Expansion::default();
+                    continue;
+                }
+                let captured = self
+                    .press
+                    .is_some_and(|p| p.id == b.id && p.part == Part::Thumb);
+                let hovered = hot.is_some_and(|h| h.0 == b.id);
+                // Leaving the window with an expanded thumb goes directly
+                // to the fade, without first shrinking the thumb.
+                if self.pointer.is_some() || captured || b.expansion.since.is_some() {
+                    self.redraw |= b.expansion.advance(now, hovered, captured);
+                }
+            }
         }
         if let Some(press) = &mut self.press {
             if press.part != Part::Thumb && now >= press.repeat {
@@ -840,9 +930,35 @@ mod tests {
     }
 
     #[test]
+    fn overlay_expansion_and_track_opacity() {
+        let mut b = Bar::parse(&fixture()["bars"][0], true).unwrap();
+        let start = Instant::now();
+        assert!(b.expansion.advance(start, true, false));
+        assert!(b.expansion.advance(start + THINNING / 2, true, false));
+        assert_eq!(b.expansion.amount, 0.5);
+        let mut marks = vec![];
+        b.paint(&mut marks, Some(Part::Thumb), None, true, 1., None);
+        assert_eq!(marks[0].color, 0x80fcfcfc);
+        assert_eq!(marks.last().unwrap().rect, [790., 18., 7., 134.]);
+        b.expansion.advance(start + THINNING / 2, false, false);
+        assert_eq!(b.expansion.amount, 0.5);
+        b.expansion.advance(start + THINNING * 2, false, false);
+        assert_eq!(b.expansion.amount, 0.);
+        assert!(!b.expansion.advance(start + THINNING * 3, false, false));
+    }
+
+    #[test]
     fn invisible_overlay_passes_input_until_scroll() {
         let mut s = Scrollbars::new(true);
         s.update(fixture());
+        assert!(s.flashes.is_empty());
+        let mut resized = fixture();
+        resized["bars"][0]["metrics"][5] = json!(4000);
+        s.update(resized);
+        assert!(s.flashes.is_empty());
+        let mut port = fixture();
+        port["bars"][0]["metrics"][7] = json!(565);
+        s.update(port);
         let start = s.flashes[&0];
         assert_eq!(s.alpha(0, start + FADE_DELAY), 1.);
         assert_eq!(s.alpha(0, start + FADE_DELAY + FADE / 2), 0.5);
@@ -851,6 +967,7 @@ mod tests {
         assert!(!s.pointer(22, [795., 60.], false));
         assert!(!s.pointer(20, [795., 60.], false));
         let mut data = fixture();
+        data["bars"][0]["metrics"][7] = json!(565);
         data["bars"][0]["metrics"][9] = json!(50);
         s.update(data);
         assert!(s.pointer(20, [795., 60.], false));

@@ -212,9 +212,13 @@ def overlay(hwnd, reports):
     assert kind == 2 and sy > 0, "Wheel did not scroll"
     time.sleep(.12)
     assert visible(), "Wheel failed to reveal the minimal thumb"
+    assert np.max(np.abs(helpers["capture"](hwnd)[h//2, x].astype(np.int16)
+                         - [16, 128, 94])) <= 2, "Minimal overlay showed a track"
     move(x)
     time.sleep(1)
     assert visible(), "Overlay faded under pointer"
+    assert np.max(np.abs(helpers["capture"](hwnd)[h//2, x].astype(np.int16)
+                         - 252)) <= 2, "Hover failed to expand the track"
     move(w // 2)
     time.sleep(1.1)
     assert not visible(), "Overlay failed to fade after leaving"
