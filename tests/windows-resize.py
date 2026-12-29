@@ -20,10 +20,15 @@ import win32process
 PAGE = b"""<!doctype html><title>Resize test</title>
 <body style="margin:0;background:#abc">
 <script>
-let seq = 0;
-const report = () => fetch(`/size?w=${innerWidth}&h=${innerHeight}&seq=${seq++}`).catch(() => {});
-addEventListener("resize", report);
-setInterval(report, 100);
+let seq = 0, pending = false;
+function report() {
+  if (pending) return;
+  pending = true;
+  fetch(`/size?w=${innerWidth}&h=${innerHeight}&dpr=${devicePixelRatio}&seq=${seq++}`)
+    .then(() => pending = false, () => pending = false);
+}
+// Sample instead of creating a network request on every resize event.
+setInterval(report, 60);
 report();
 </script>"""
 
@@ -46,7 +51,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return
         if route.path == "/size":
             query = parse_qs(route.query)
-            self.server.sizes.put((time.monotonic(), int(query["w"][0]), int(query["h"][0])))
+            self.server.sizes.put((time.monotonic(), int(query["w"][0]), int(query["h"][0]),
+                                   float(query["dpr"][0])))
         self.send_response(204)
         self.end_headers()
 
@@ -78,12 +84,14 @@ def check(hwnd, reports):
         last = None
         while time.monotonic() - start < 15:
             try:
-                stamp, w, h = reports.get(timeout=.2)
+                stamp, w, h, dpr = reports.get(timeout=.2)
             except Empty:
                 continue
-            last = w, h
+            last = w, h, dpr
+            expected_dpr = min(scale, (4096 * 96 // max(w, h)) / 96)
             cw, ch = gui.GetClientRect(hwnd)[2:]
             if (stamp >= start and gui.GetWindowRect(hwnd) == rect
+                    and abs(dpr - expected_dpr) < .001
                     and abs(cw / scale - w) <= 1 and abs(ch / scale - 86 - h) <= 1):
                 return
         raise RuntimeError(f"{label}: expected {rect}, got {gui.GetWindowRect(hwnd)}, page {last}")
@@ -111,7 +119,7 @@ def check(hwnd, reports):
                 windows.add(gui.GetClientRect(hwnd)[2:])
                 while True:
                     try:
-                        stamp, w, h = reports.get_nowait()
+                        stamp, w, h, _ = reports.get_nowait()
                     except Empty:
                         break
                     if stamp >= begin:

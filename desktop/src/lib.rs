@@ -21,7 +21,7 @@ thread_local! {
 }
 
 #[no_mangle]
-pub extern "C" fn shell_start() -> u64 {
+pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
     let arg = std::env::args().nth(1);
     let test = arg.as_deref() == Some("--smoke");
     let url = if test {
@@ -31,7 +31,9 @@ pub extern "C" fn shell_start() -> u64 {
     } else {
         arg.as_deref().and_then(destination).unwrap_or_else(home)
     };
-    let browser = Browser::new(url, || {});
+    // The host's thread-safe event queue wakes a blocked UI poll. The worker
+    // is joined by shell_stop before the window handle can be released.
+    let browser = Browser::new(url, move || wake(host));
     HOST.with(|host| {
         *host.borrow_mut() = Some(Controller {
             browser,
@@ -49,12 +51,14 @@ pub extern "C" fn shell_stop() {
 }
 
 #[no_mangle]
-pub extern "C" fn shell_poll(w: u64, h: u64) -> u64 {
+pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
     HOST.with(|host| {
         let mut slot = host.borrow_mut();
         let Some(c) = slot.as_mut() else { return 2 };
-        c.browser
-            .resize([w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize]);
+        c.browser.resize(
+            [w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize],
+            dpi as u32,
+        );
         let events = c.browser.drain();
         if c.browser.closed {
             return 2;
@@ -85,6 +89,7 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             12 => u64::from(b.tab().is_some_and(|t| t.can_back)),
             13 => u64::from(b.tab().is_some_and(|t| t.can_forward)),
             14 => u64::from(b.tab().is_some_and(|t| t.loading)),
+            15 => u64::from(b.dpi),
             _ => 0,
         }
     })

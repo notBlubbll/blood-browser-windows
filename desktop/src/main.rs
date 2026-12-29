@@ -514,7 +514,7 @@ impl eframe::App for Desktop {
                     (r.width().round() as usize).clamp(1, limit),
                     (r.height().round() as usize).clamp(1, limit),
                 ];
-                b.resize(size);
+                b.resize(size, (ctx.pixels_per_point() * 96.0).round() as u32);
                 if !b.fatal.is_empty() {
                     ui.centered_and_justified(|ui| ui.colored_label(ACCENT, &b.fatal));
                 } else if let Some(tex) = self.texture.as_ref().filter(|_| b.pixels.is_some()) {

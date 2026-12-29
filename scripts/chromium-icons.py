@@ -158,7 +158,7 @@ if __name__ == "__main__":
     sizes = dict(SIZES, minimize=10, maximize10=10, maximize11=10,
                  restore10=10, restore11=10, exit=10, footL=12, footR=12, favicon=16)
     data = b"".join(render(name, dip, dpi) for name, dip in sizes.items()
-                    for dpi in (96, 120, 144, 168, 192, 216, 240, 288, 336, 384))
+                    for dpi in (96, 101, 108, 120, 132, 144, 156, 168, 180, 192, 216, 240, 288, 336, 384))
     dest = ROOT / "masks.bin"
     if "--check" in sys.argv:
         if dest.read_bytes() != data:

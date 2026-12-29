@@ -7,9 +7,11 @@ extern service Controller {
     fn button() -> u64 = "shell_button_next";
     fn frame_state(start: u64) -> u64 = "shell_frame_state";
     fn icon(name: [u8], dpi: u64, color: u32, mut dst: [u8]) -> u64 = "shell_icon";
-    fn start() -> u64 = "shell_start";
+    fn address_bounds(x: u64, y: u64, width: u64, height: u64) = "shell_address_bounds";
+    fn waker(host: u64) -> u64 = "shell_waker";
+    fn start(host: u64, callback: u64) -> u64 = "shell_start_host";
     fn stop() = "shell_stop";
-    fn poll(w: u64, h: u64) -> u64 = "shell_poll";
+    fn poll(w: u64, h: u64, dpi: u64) -> u64 = "shell_poll";
     fn value(key: u64) -> u64 = "shell_value";
     fn read(key: u64, index: u64, mut dst: [u8]) -> u64 = "shell_read";
     fn action(op: u64, arg: u64, x: f32, y: f32, dx: f32, dy: f32, mods: u64, text: [u8]) = "shell_action";
@@ -520,7 +522,8 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     if Controller.read(5, 0, mut data) != n { return false }
     // Extend the page background into newly exposed space until the next frame.
     s.background = (data[0].to_u32() << 16) | (data[1].to_u32() << 8) | data[2].to_u32()
-    s.bitmap = ui.Size { w: w.to_f32(), h: h.to_f32() }
+    let scale = Controller.value(15).to_f32() / 96.0
+    s.bitmap = ui.Size { w: w.to_f32() / scale, h: h.to_f32() / scale }
     let slot = ui.ExternalSlot { raw: 1u32 }
     if !window.upload_external(slot, data, w, h, ui.PixelOrder.Rgba8) { return false }
     s.image = ui.ImageId.external(slot)
@@ -598,7 +601,8 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     if Controller.attach() == 0 { return 6u8 }
     let _ = window.set_visible(true)
     let _ = window.set_min_size(500.0, 320.0)
-    let test_mode = Controller.start() != 0
+    let host = window.host_handle()
+    let test_mode = Controller.start(host, Controller.waker(host)) != 0
     defer { Controller.stop() }
     let scene = ui.Scene.open<Msg>(1024u64, 1120.0, 760.0)
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -609,13 +613,14 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     let phase: u64 = 0
     let before: u64 = 0
     let resized = false
+    let masks: [u64; 28] = [0; 28]
     let start = std.perf.now_ns()
     scene.input_with(mut s, .Tick { now_ns: start }, draw, on)
     loop {
         let drag = if scene.rect_of(tabs_id().child("add")) is .Some(r) { (r.x + r.w).to_u64() } else { 0u64 }
         let flags = Controller.frame_state(drag)
         if flags != s.caption_flags {
-            if (flags >> 16) != (s.caption_flags >> 16) && !load_symbols(mut window, flags >> 16) { return 7u8 }
+            if (flags >> 16) != (s.caption_flags >> 16) && !load_symbols(mut window, flags >> 16, mut masks) { return 7u8 }
             s.caption_flags = flags
             scene.invalidate()
         }
@@ -643,14 +648,21 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
         }
         let vp = scene.vp()
         let size = page_size(vp.w, vp.h, s.panel, header_height(s))
-        let result = Controller.poll(size.w.to_u64(), size.h.to_u64())
+        let result = Controller.poll(size.w.to_u64(), size.h.to_u64(), flags >> 16)
         if result == 2 { break }
         if result == 1 {
             if !update(mut s, mut window, mut scratch, mut pixels) { return 3u8 }
             scene.invalidate()
         }
         let kind = scene.step_host_with(s, mut window, draw)
-        if !(kind is ui.engine.FrameKind.Idle) { let _ = window.present(mut scene, kind, scene.wants_frame()) }
+        if !(kind is ui.engine.FrameKind.Idle) {
+            snap_images(mut window.core.fb, vp, flags >> 16, masks)
+            let _ = window.present(mut scene, kind, scene.wants_frame())
+            let field = ui.key("root").child("nav").child("omnibox").child("url")
+            if s.popup == 0 && scene.rect_of(field) is .Some(r) {
+                Controller.address_bounds(r.x.to_u64(), r.y.to_u64(), r.w.to_u64(), r.h.to_u64())
+            } else { Controller.address_bounds(0, 0, 0, 0) }
+        }
         if test_mode {
             if std.perf.now_ns() - start > 30_000_000_000 {
                 scene.invalidate()
@@ -680,9 +692,13 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
                 before = s.frame
                 scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { opt: true } }, draw, on)
                 phase = 4
-            } else if phase == 4 && s.url == "blood://newtab" && s.frame > before {
+            } else if phase == 4 && s.url == "blood://newtab" && s.frame > before
+                && s.background == 0x570f13 && !s.loading && !s.image.is_none() {
+                // Navigation metadata can precede the new pixels. Never
+                // capture the outstanding white about:blank frame.
                 scene.invalidate()
                 let capture = scene.step_host_with(s, mut window, draw)
+                snap_images(mut window.core.fb, vp, flags >> 16, masks)
                 let _ = window.present_offscreen(mut scene, capture, false)
                 if !window.screenshot("blood-ui-smoke.png") { return 4u8 }
                 return 0u8

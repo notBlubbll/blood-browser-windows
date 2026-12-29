@@ -52,6 +52,15 @@ def click(hwnd, x, y):
         win32gui.PostMessage(hwnd, msg, flags, point)
 
 
+def double_click(hwnd, x, y):
+    scale = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96
+    point = round(x * scale) | (round(y * scale) << 16)
+    win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, 0, point)
+    for _ in range(2):
+        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, point)
+        win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, point)
+
+
 def key(hwnd, vk):
     win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, 1)
     win32gui.PostMessage(hwnd, win32con.WM_KEYUP, vk, 0xC0000001)
@@ -94,6 +103,15 @@ def main(exe):
                 expect(server.events, "/ready/clicked")
                 click(hwnd, 59, 63)  # Toolbar Forward.
                 expect(server.events, "/ready/typed")
+                # Two normal clicks select the whole address, so typing the
+                # full replacement URL replaces it without End/Backspace or
+                # clipboard access.
+                double_click(hwnd, 390, 63)
+                replacement = f"http://127.0.0.1:{server.server_port}/replaced"
+                for char in replacement:
+                    win32gui.PostMessage(hwnd, win32con.WM_CHAR, ord(char), 1)
+                key(hwnd, win32con.VK_RETURN)
+                expect(server.events, "/ready/replaced")
                 click(hwnd, 45, 102)
                 expect(server.events, "/ready/saved")
                 win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
@@ -103,7 +121,7 @@ def main(exe):
                 if process.poll() is None:
                     process.kill()
                 server.shutdown()
-    print("PASS: Win32 click, DOM navigation, address editing, Enter, Back, Forward, bookmark and window close")
+    print("PASS: Win32 click, DOM navigation, address editing, double-click address replacement, Enter, Back, Forward, bookmark and window close")
 
 
 if __name__ == "__main__":

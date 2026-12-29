@@ -85,7 +85,8 @@ pub struct Browser {
     pub address: String,
     pub editing: bool,
     pub size: [usize; 2],
-    resize_in_flight: Option<(u64, [usize; 2])>,
+    pub dpi: u32,
+    resize_in_flight: Option<(u64, [usize; 2], u32)>,
     pub pixels: Option<surface::Bitmap>,
     pub clipboard: Option<String>,
     pub context_link: Option<String>,
@@ -120,6 +121,7 @@ impl Browser {
             address: String::new(),
             editing: false,
             size: [1080, 640],
+            dpi: 96,
             resize_in_flight: None,
             pixels: None,
             clipboard: None,
@@ -259,9 +261,11 @@ impl Browser {
             }
         }
     }
-    pub fn resize(&mut self, size: [usize; 2]) {
-        if self.size != size {
+    pub fn resize(&mut self, size: [usize; 2], dpi: u32) {
+        let dpi = render_dpi(size, dpi);
+        if self.size != size || self.dpi != dpi {
             self.size = size;
+            self.dpi = dpi;
             // A busy renderer may still be laying out the previous viewport.
             // Keep only the newest target so frame ACKs don't queue behind
             // the entire mouse trail.
@@ -274,9 +278,9 @@ impl Browser {
         let [width, height] = self.size;
         let id = self.command(
             "Emulation.setDeviceMetricsOverride",
-            json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":false}),
+            json!({"width":width,"height":height,"deviceScaleFactor":self.dpi as f64 / 96.0,"mobile":false}),
         );
-        self.resize_in_flight = (id != 0).then_some((id, self.size));
+        self.resize_in_flight = (id != 0).then_some((id, self.size, self.dpi));
     }
     pub fn activate(&mut self, i: usize) {
         if i >= self.tabs.len() {
@@ -353,10 +357,10 @@ impl Browser {
             .position(|t| !sid.is_empty() && t.sid == sid);
         let method = v["method"].as_str().unwrap_or("");
         if let Some(id) = v["id"].as_u64() {
-            if let Some((request, sent)) = self.resize_in_flight {
+            if let Some((request, sent, dpi)) = self.resize_in_flight {
                 if request == id {
                     self.resize_in_flight = None;
-                    if sent != self.size {
+                    if sent != self.size || dpi != self.dpi {
                         self.apply_size();
                     }
                 }
@@ -513,7 +517,9 @@ impl Browser {
                         return;
                     }
                     let image = if raw {
-                        self.surface.as_ref().and_then(|s| s.image(p))
+                        self.surface
+                            .as_ref()
+                            .and_then(|s| s.image(p, &mut self.pixels))
                     } else {
                         surface::png_frame(p)
                     };
@@ -561,14 +567,30 @@ impl Browser {
         }
     }
     pub fn drain(&mut self) -> bool {
-        for i in 0..256 {
+        let mut changed = false;
+        for _ in 0..256 {
             let Ok(v) = self.engine.events.try_recv() else {
-                return i != 0;
+                break;
             };
+            // Mouse movement, screencast ACKs and viewport changes return
+            // empty replies. Process them without rebuilding the entire UI.
+            changed |= v.get("method").is_some()
+                || v.get("error").is_some()
+                || v["result"].get("errorText").is_some()
+                || v["id"]
+                    .as_u64()
+                    .is_some_and(|id| self.pending.contains_key(&id));
             self.event(v);
         }
-        true
+        changed
     }
+}
+
+// Keep CSS coordinates stable. Only lower the raster scale when the requested
+// physical bitmap would exceed the shared surface's per-axis limit.
+fn render_dpi([w, h]: [usize; 2], dpi: u32) -> u32 {
+    dpi.max(96)
+        .min((surface::LIMIT * 96 / w.max(h).max(1)) as u32)
 }
 
 pub fn is_web(u: &str) -> bool {
@@ -585,6 +607,13 @@ fn web_link(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_scale_fits_the_surface() {
+        assert_eq!(render_dpi([1120, 674], 101), 101);
+        assert_eq!(render_dpi([1920, 1080], 192), 192);
+        assert_eq!(render_dpi([3200, 1800], 144), 122);
+        assert_eq!(render_dpi([1200, 4096], 192), 96);
+    }
     #[test]
     fn addresses_and_queries() {
         assert_eq!(

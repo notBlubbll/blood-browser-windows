@@ -5,6 +5,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 enum { CAPACITY = 128, CANCEL = 5 };
 static uint64_t events[CAPACITY];
@@ -12,6 +13,21 @@ static unsigned head, count, held;
 static HWND frame;
 static int drag_start, hover, pressed;
 static BOOL win11;
+
+// pkg/ui's thread-safe event inbox. The controller joins its worker before
+// Window.close, so no callback can outlive this host.
+extern uint64_t blood_ui_post_event(uint64_t, uint64_t, uint64_t, int64_t, int64_t);
+static uint64_t ui_host;
+
+static void wake_ui(uint64_t host) {
+    blood_ui_post_event(host, 1, 0, 0, 0); // EV_TICK
+}
+
+// Blood's extern service carries opaque native addresses as u64 on Win64.
+uint64_t shell_waker(uint64_t host) {
+    ui_host = host;
+    return (uintptr_t)wake_ui;
+}
 
 // DefWindowProc's modal sizing loop keeps the application inside DispatchMessage.
 // pkg/ui cannot replay a viewport-dependent draw there, and CDP cannot run.
@@ -23,6 +39,44 @@ static struct {
     RECT original;
     BOOL pending;
 } sizing;
+
+// The address field is an ordinary client-area control and the window class
+// has no CS_DBLCLKS, so Windows never sends WM_LBUTTONDBLCLK for it. Match two
+// normal down/up clicks against the system double-click time and distance.
+// Single-click caret placement and drag selection stay with pkg/ui.
+static struct {
+    RECT rect; // physical client pixels
+    BOOL tracking, second, pending;
+    POINT down;
+    DWORD down_time;
+} address;
+
+static void address_down(HWND w, LPARAM lp) {
+    POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    const DWORD now = (DWORD)GetMessageTime();
+    const UINT dpi = GetDpiForWindow(w);
+    address.tracking = PtInRect(&address.rect, p);
+    address.second = address.pending && now - address.down_time <= GetDoubleClickTime() &&
+        2 * labs(p.x - address.down.x) <= GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi) &&
+        2 * labs(p.y - address.down.y) <= GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi);
+    address.down = p;
+    address.down_time = now;
+    address.pending = FALSE;
+}
+
+static BOOL address_move(HWND w, LPARAM lp, BOOL up) {
+    if (!address.tracking) return FALSE;
+    POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    const UINT dpi = GetDpiForWindow(w);
+    if (!PtInRect(&address.rect, p) ||
+        labs(p.x - address.down.x) > GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
+        labs(p.y - address.down.y) > GetSystemMetricsForDpi(SM_CYDRAG, dpi))
+        address.tracking = FALSE;
+    if (!up || !address.tracking) return FALSE;
+    address.tracking = FALSE;
+    address.pending = !address.second;
+    return address.second;
+}
 
 static BOOL place(HWND w, RECT r) {
     RECT current;
@@ -139,6 +193,7 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
     }
     case WM_NCMOUSELEAVE: hover = 0; break;
     case WM_NCLBUTTONDOWN:
+        address.pending = FALSE;
         if (wp >= HTLEFT && wp <= HTBOTTOMRIGHT && !IsZoomed(w) &&
             (GetWindowLongPtrW(w, GWL_STYLE) & WS_THICKFRAME) &&
             GetWindowRect(w, &sizing.original)) {
@@ -157,6 +212,9 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
             SetCapture(w);
             return 0;
         }
+        break;
+    case WM_LBUTTONDOWN:
+        if (!sizing.edge && !pressed) address_down(w, lp);
         break;
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
@@ -189,11 +247,19 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
             }
             return 0;
         }
+        if (address_move(w, lp, msg == WM_LBUTTONUP)) {
+            // Route the existing Ctrl+L binding after the pointer release
+            // and before any typing already waiting in the same batch.
+            LRESULT result = DefSubclassProc(w, msg, wp, lp);
+            blood_ui_post_event(ui_host, 7, 1, 'l', 0); // EV_KEY, UI_MOD_CMD
+            return result;
+        }
         hover = 0;
         break;
     case WM_RBUTTONDOWN: case WM_RBUTTONUP:
     case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
         if (sizing.edge) return 0;
+        address.pending = FALSE;
         const unsigned bit = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ? 2 : 4;
         const BOOL down = msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
         if (count == CAPACITY) {
@@ -221,6 +287,7 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         return 0;
     }
     case WM_KEYDOWN:
+        address.pending = FALSE;
         if (sizing.edge) {
             if (wp == VK_ESCAPE) {
                 end_resize(w);
@@ -233,6 +300,8 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         if (sizing.edge) end_resize(w);
         pressed = 0;
         if (held) cancel();
+        address.tracking = FALSE;
+        if (msg != WM_CAPTURECHANGED) address.pending = FALSE;
         break;
     case WM_NCDESTROY:
         frame = NULL;
@@ -285,4 +354,15 @@ uint64_t shell_button_next(void) {
     head = (head + 1) % CAPACITY;
     --count;
     return event;
+}
+
+void shell_address_bounds(uint64_t x, uint64_t y, uint64_t width, uint64_t height) {
+    if (!frame) return;
+    const UINT dpi = GetDpiForWindow(frame);
+    RECT rect = {MulDiv((int)x, dpi, 96), MulDiv((int)y, dpi, 96),
+                 MulDiv((int)(x + width), dpi, 96), MulDiv((int)(y + height), dpi, 96)};
+    if (!EqualRect(&address.rect, &rect)) {
+        address.pending = address.tracking = FALSE;
+        address.rect = rect;
+    }
 }

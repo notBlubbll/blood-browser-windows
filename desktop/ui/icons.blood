@@ -1,5 +1,30 @@
 namespace blood_desktop
 
+// D3D12 rounds each swap-chain axis independently. Snap only the submitted
+// image quads, keeping the logical layout and input hit regions unchanged.
+fn snap_images(mut fb: ui.engine.FrameBuffers, vp: ui.Size, dpi: u64, masks: [u64; 28]) {
+    if vp.w <= 0.0 || vp.h <= 0.0 || dpi == 0 { return }
+    let scale = dpi.to_f32() / 96.0
+    let sx = (vp.w * scale + 0.5).floor() / vp.w
+    let sy = (vp.h * scale + 0.5).floor() / vp.h
+    for i in 0..fb.images.len() {
+        let r = std.simd.f32x4.to_array(fb.images[i].rect)
+        let slot = (fb.images[i].image & 0x7fffffffu32).to_u64()
+        let page = slot == 1
+        let w = (r[2] * scale + 0.5).floor()
+        let h = (r[3] * scale + 0.5).floor()
+        // Chromium rounds vector masks up and caption masks to nearest.
+        // Use the actual upload size when it fits within a pixel of the box.
+        if !page && slot < 28 {
+            let n = masks[slot].to_f32()
+            if n > 0.0 && (w - n).abs() <= 1.0 && (h - n).abs() <= 1.0 { w = n; h = n }
+        }
+        let x = r[0] * sx + (if page { 0.0 } else { (r[2] * sx - w) * 0.5 })
+        let y = r[1] * sy + (if page { 0.0 } else { (r[3] * sy - h) * 0.5 })
+        fb.images[i].rect = std.simd.f32x4.from_array([(x + 0.5).floor() / sx, (y + 0.5).floor() / sy, w / sx, h / sy])
+    }
+}
+
 // Slot 1 is the live page. Load the Chromium masks only on a DPI change.
 priv fn symbol_slot(name: str) -> u32 {
     match name {
@@ -33,7 +58,7 @@ priv fn symbol_slot(name: str) -> u32 {
     }
 }
 
-fn load_symbols(mut window: ui.Window, dpi: u64) -> bool needs { Controller, ui.WindowHost } {
+fn load_symbols(mut window: ui.Window, dpi: u64, mut masks: [u64; 28]) -> bool needs { Controller, ui.WindowHost } {
     let pixels = std.buf.filled<u8>(32768, 0u8)
     for name in ["back", "forward", "reload", "home", "menu", "star", "starred",
                  "sliders", "search", "globe", "chevron", "plus", "close",
@@ -43,6 +68,7 @@ fn load_symbols(mut window: ui.Window, dpi: u64) -> bool needs { Controller, ui.
         let n = Controller.icon(name, dpi, color, mut std.buf.slice_u8_mut(mut pixels, 0, 32768))
         if n == 0 || n > 90 { return false }
         let slot = ui.ExternalSlot { raw: symbol_slot(name) }
+        masks[slot.raw.to_u64()] = n
         if !window.upload_external(slot, std.buf.slice_u8(pixels, 0, n * n * 4), n, n, ui.PixelOrder.Rgba8) { return false }
     }
     true

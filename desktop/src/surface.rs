@@ -57,7 +57,7 @@ impl Surface {
         }
     }
 
-    pub fn image(&self, params: &Value) -> Option<Bitmap> {
+    pub fn image(&self, params: &Value, previous: &mut Option<Bitmap>) -> Option<Bitmap> {
         if params["bloodSurface"].as_str()? != self.key {
             return None;
         }
@@ -69,9 +69,12 @@ impl Surface {
         // SAFETY: bounded by the mapped byte count. Materialize owned pixels
         // synchronously, before sending the screencast acknowledgement.
         let rgba = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), w * h * 4) };
+        let mut pixels = previous.take().map(|b| b.rgba).unwrap_or_default();
+        pixels.clear();
+        pixels.extend_from_slice(rgba);
         Some(Bitmap {
             size: [w, h],
-            rgba: rgba.to_vec(),
+            rgba: pixels,
         })
     }
 }

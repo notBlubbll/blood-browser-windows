@@ -12,6 +12,8 @@ The tab strip, toolbar and new tab page use the palette from Attacktive's [Spicy
 
 Right-click a tab to duplicate or close it, the address field to copy, paste or select all, or the page for navigation and selection actions. On a web link you can also copy its address or open it in a background tab. Middle-click a link to open a background tab, or a tab to close it. Pages receive `contextmenu` and `auxclick` and can cancel the corresponding default action.
 
+Double-click the address text to select the entire URL. A single click places the caret, and dragging selects a range.
+
 Drag the empty space beside the tabs to move the window. Double-click it to maximize or restore. F11 toggles fullscreen. Drag any edge or corner to resize. Press Escape during a drag to restore the previous bounds. The minimum client area is 500 × 320 device-independent pixels.
 
 | Shortcut | Action |
@@ -38,6 +40,8 @@ Differences remain: Blood draws its own text, menus, panels, focus and hover eff
 
 The Windows port adds an optional `bloodSurface` parameter to `Page.startScreencast` with `format: "png"`. The shell creates a new 64 MiB pagefile-backed `Local\BloodFrame-<key>` mapping for the active tab. The key is 32 random lowercase hexadecimal characters. Blood copies top-down, premultiplied RGBA8 pixels there and sends `Blood.frame` over CDP with the key, width, height and frame number. The shell copies `width × height × 4` bytes before sending `Page.screencastFrameAck`. One frame can be outstanding. Each viewport dimension is capped at 4096.
 
+Both shells request the monitor's pixel density from the renderer. The page keeps its logical viewport and input coordinates. If either bitmap dimension would exceed 4096 pixels, the controller lowers the raster scale to fit. Blood UI aligns page and icon textures to physical pixel boundaries.
+
 Shared mode skips PNG encoding, Base64 and image transport over the socket. It still uses CPU rasterization, a memory copy and a GPU upload. A 16 ms minimum capture interval is a scheduling limit; achieved frame rate depends on page work. Canvas changes can take up to the engine's 250 ms recheck interval to be noticed. Open Page information to see the active transport. If the mapping is unavailable the engine sends a standard PNG frame. Set `BLOOD_DESKTOP_PNG=1` to force that path. Ordinary CDP clients need no changes.
 
 ## Build and verify
@@ -52,7 +56,7 @@ The script checks the engine checksum, builds the controller and both shells, ru
 
 With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to test Win32 input. It starts an ephemeral loopback fixture, uses a temporary bookmarks file, enables private networks only for the test process and sends mouse and keyboard messages directly to that process's window. It checks a page click, the address field, Back, Forward and the bookmarks bar, then closes the test window.
 
-`python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands, fullscreen, minimum size and Escape. `python tests/windows-resize.py` checks that the page viewport tracks corner drags before mouse release. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size.
+`python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands, fullscreen, minimum size and Escape. `python tests/windows-resize.py` checks the page pixel ratio and viewport during continuous corner drags. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size. `python tests/windows-dpi.py` compares the same capture against a fresh engine render at the monitor's scale.
 
 The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Material Symbols licenses in `Desktop-dependencies.txt`. To reproduce the masks, install `skia-python==144.1` and `numpy`, then run `python scripts/chromium-icons.py --check` from the repository root. Omit `--check` to regenerate. The script uses the checked-in source assets and needs no network. At a custom display scale the window uses the nearest available mask.
 
