@@ -13,7 +13,12 @@ const CAPACITY: usize = LIMIT * LIMIT * 4;
 
 pub struct Bitmap {
     pub size: [usize; 2],
-    pub rgba: Vec<u8>,
+    pub pixels: Option<Pixels>,
+}
+
+pub enum Pixels {
+    Shared { session_id: u64 },
+    Png(Vec<u8>),
 }
 
 // Each activation gets a fresh mapping. The renderer writes one frame and
@@ -57,7 +62,7 @@ impl Surface {
         }
     }
 
-    pub fn image(&self, params: &Value, previous: &mut Option<Bitmap>) -> Option<Bitmap> {
+    pub fn image(&self, params: &Value) -> Option<Bitmap> {
         if params["bloodSurface"].as_str()? != self.key {
             return None;
         }
@@ -66,16 +71,21 @@ impl Surface {
         if !(1..=LIMIT).contains(&w) || !(1..=LIMIT).contains(&h) {
             return None;
         }
-        // SAFETY: bounded by the mapped byte count. Materialize owned pixels
-        // synchronously, before sending the screencast acknowledgement.
-        let rgba = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), w * h * 4) };
-        let mut pixels = previous.take().map(|b| b.rgba).unwrap_or_default();
-        pixels.clear();
-        pixels.extend_from_slice(rgba);
         Some(Bitmap {
             size: [w, h],
-            rgba: pixels,
+            pixels: Some(Pixels::Shared {
+                session_id: params["sessionId"].as_u64()?,
+            }),
         })
+    }
+
+    // Keep the slice inside the call: the caller acknowledges the frame
+    // immediately afterwards, allowing the renderer to reuse the mapping.
+    pub fn read<T>(&self, len: usize, copy: impl FnOnce(&[u8]) -> T) -> T {
+        assert!(len <= CAPACITY);
+        // SAFETY: the live mapping covers CAPACITY bytes; the renderer has
+        // completed the write and is waiting for Page.screencastFrameAck.
+        copy(unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), len) })
     }
 }
 
@@ -101,17 +111,18 @@ pub fn png_frame(params: &Value) -> Option<Bitmap> {
     if info.bit_depth != png::BitDepth::Eight {
         return None;
     }
-    match info.color_type {
-        png::ColorType::Rgba => Some(Bitmap { size, rgba: buf }),
-        png::ColorType::Rgb => Some(Bitmap {
-            size,
-            rgba: buf
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .flat_map(|p| [p[0], p[1], p[2], 255])
-                .collect(),
-        }),
-        _ => None,
-    }
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(Bitmap {
+        size,
+        pixels: Some(Pixels::Png(rgba)),
+    })
 }

@@ -139,15 +139,17 @@ pub unsafe extern "C" fn shell_read(key: u64, index: usize, dst: *mut u8, cap: u
             3 => b.bookmarks.get(index).cloned().unwrap_or_default(),
             4 => b.history.get(index).cloned().unwrap_or_default(),
             5 => {
-                let Some(image) = &b.pixels else { return 0 };
-                let bytes = image.rgba.len();
-                if bytes > cap {
-                    return 0;
-                }
-                unsafe {
-                    std::ptr::copy_nonoverlapping(image.rgba.as_ptr(), dst, bytes);
-                }
-                return bytes;
+                return b
+                    .read_frame(|_, bytes| {
+                        if bytes.len() > cap {
+                            return 0;
+                        }
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                        }
+                        bytes.len()
+                    })
+                    .unwrap_or(0);
             }
             6 => b
                 .clipboard

@@ -38,6 +38,9 @@ static struct {
     POINT start, point;
     RECT original;
     BOOL pending;
+    SIZE backing;
+    UINT dpi;
+    BOOL boosted;
 } sizing;
 
 // The address field is an ordinary client-area control and the window class
@@ -88,7 +91,43 @@ static BOOL place(HWND w, RECT r) {
 static void end_resize(HWND w) {
     sizing.edge = 0;
     sizing.pending = FALSE;
+    if (sizing.boosted) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        sizing.boosted = FALSE;
+    }
+    if (sizing.dpi) {
+        sizing.dpi = 0;
+        RECT r;
+        if (!IsIconic(w) && GetClientRect(w, &r))
+            SendMessageW(w, WM_SIZE, IsZoomed(w) ? SIZE_MAXIMIZED : SIZE_RESTORED,
+                         MAKELPARAM(r.right, r.bottom));
+    }
     if (GetCapture() == w) ReleaseCapture();
+}
+
+// A DirectComposition visual is clipped by the HWND, with no scaling. Keep
+// its swap chain at the high-water mark during capture. pkg/ui handles the
+// backing allocation, while EV_RESIZE always describes the visible viewport.
+// The HWND swap-chain fallback stretches to fit, so it must stay exact.
+static LRESULT drag_size(HWND w, WPARAM wp, LPARAM lp) {
+    const UINT dpi = sizing.dpi;
+    const int width = MulDiv(LOWORD(lp), 96, dpi);
+    const int height = MulDiv(HIWORD(lp), 96, dpi);
+    if (width > sizing.backing.cx || height > sizing.backing.cy) {
+        if (width > sizing.backing.cx) sizing.backing.cx = width + 128;
+        if (height > sizing.backing.cy) sizing.backing.cy = height + 128;
+        DefSubclassProc(w, WM_SIZE, wp, MAKELPARAM(MulDiv(sizing.backing.cx, dpi, 96),
+                                                  MulDiv(sizing.backing.cy, dpi, 96)));
+    }
+    // Consecutive resize events coalesce in the host inbox.
+    if (blood_ui_post_event(ui_host, 2, 0, width * 16, height * 16)) return 0;
+    sizing.dpi = 0;
+    return DefSubclassProc(w, WM_SIZE, wp, lp);
+}
+
+uint64_t shell_backing_size(void) {
+    if (!sizing.dpi) return 0;
+    return ((uint64_t)sizing.backing.cx << 32) | (uint32_t)sizing.backing.cy;
 }
 
 uint64_t shell_apply_resize(void) {
@@ -151,6 +190,17 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
                                 UINT_PTR id, DWORD_PTR data) {
     (void)data;
     switch (msg) {
+    case WM_SIZE:
+        if (sizing.dpi) {
+            if (wp == SIZE_RESTORED && GetDpiForWindow(w) == sizing.dpi &&
+                LOWORD(lp) && HIWORD(lp) && LOWORD(lp) < 15872 && HIWORD(lp) < 15872)
+                return drag_size(w, wp, lp);
+            sizing.dpi = 0;
+        }
+        break;
+    case WM_DPICHANGED:
+        sizing.dpi = 0;
+        break;
     case WM_NCACTIVATE:
         // Keep the system caption from being painted over our tab strip.
         return DefSubclassProc(w, msg, wp, -1);
@@ -203,6 +253,17 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
             sizing.edge = (int)wp;
             sizing.start = (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             sizing.pending = FALSE;
+            // Compete with CPU-bound applications only for the duration of
+            // the gesture. Leave the engine and all other threads alone.
+            sizing.boosted = GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL &&
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            RECT r;
+            if (ui_host && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) &&
+                GetClientRect(w, &r)) {
+                sizing.dpi = GetDpiForWindow(w);
+                sizing.backing.cx = MulDiv(r.right, 96, sizing.dpi);
+                sizing.backing.cy = MulDiv(r.bottom, 96, sizing.dpi);
+            }
             return 0;
         }
         // fall through
@@ -225,6 +286,7 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
             POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (ClientToScreen(w, &p)) {
                 sizing.point = p;
+                if (!sizing.pending && msg == WM_MOUSEMOVE) wake_ui(ui_host);
                 sizing.pending = TRUE;
             }
             if (msg == WM_LBUTTONUP) {

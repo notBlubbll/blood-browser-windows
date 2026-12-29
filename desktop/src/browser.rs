@@ -517,9 +517,7 @@ impl Browser {
                         return;
                     }
                     let image = if raw {
-                        self.surface
-                            .as_ref()
-                            .and_then(|s| s.image(p, &mut self.pixels))
+                        self.surface.as_ref().and_then(|s| s.image(p))
                     } else {
                         surface::png_frame(p)
                     };
@@ -527,6 +525,10 @@ impl Browser {
                         self.pixels = Some(image);
                         self.direct = raw;
                         self.frames += 1;
+                        if raw {
+                            // Keep the shared pixels stable until read_frame.
+                            return;
+                        }
                     } else {
                         self.warn("Invalid browser frame");
                     }
@@ -566,6 +568,23 @@ impl Browser {
             }
         }
     }
+    /// Copy exactly once into the shell's staging buffer. Activation drops
+    /// both the mapping and its pending frame when it stops the old cast.
+    pub fn read_frame<T>(&mut self, copy: impl FnOnce([usize; 2], &[u8]) -> T) -> Option<T> {
+        let frame = self.pixels.as_mut()?;
+        let size = frame.size;
+        match frame.pixels.take()? {
+            surface::Pixels::Png(bytes) => Some(copy(size, &bytes)),
+            surface::Pixels::Shared { session_id } => {
+                let result = self
+                    .surface
+                    .as_ref()?
+                    .read(size[0] * size[1] * 4, |bytes| copy(size, bytes));
+                self.command("Page.screencastFrameAck", json!({"sessionId":session_id}));
+                Some(result)
+            }
+        }
+    }
     pub fn drain(&mut self) -> bool {
         let mut changed = false;
         for _ in 0..256 {
@@ -574,7 +593,7 @@ impl Browser {
             };
             // Mouse movement, screencast ACKs and viewport changes return
             // empty replies. Process them without rebuilding the entire UI.
-            changed |= v.get("method").is_some()
+            changed |= v.get("method").is_some_and(|m| m != "Page.frameResized")
                 || v.get("error").is_some()
                 || v["result"].get("errorText").is_some()
                 || v["id"]

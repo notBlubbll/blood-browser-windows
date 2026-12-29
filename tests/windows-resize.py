@@ -45,9 +45,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         if route.path == "/test":
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(PAGE)))
+            self.send_header("Content-Length", str(len(self.server.page)))
             self.end_headers()
-            self.wfile.write(PAGE)
+            self.wfile.write(self.server.page)
             return
         if route.path == "/size":
             query = parse_qs(route.query)
@@ -142,11 +142,12 @@ def check(hwnd, reports):
         expect((left + shift, top + shift, right, bottom), "after release")
 
 
-def main(exe):
+def run(exe, page, test):
     ctypes.windll.user32.SetProcessDPIAware()
     with tempfile.TemporaryDirectory() as profile, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.sizes = Queue()
+        server.page = page
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = dict(os.environ, BLOOD_DESKTOP_ALLOW_PRIVATE="1", LOCALAPPDATA=profile)
         url = f"http://127.0.0.1:{server.server_port}/test"
@@ -157,7 +158,7 @@ def main(exe):
                     if process.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError("Missing Blood window")
                     time.sleep(.05)
-                check(hwnd, server.sizes)
+                test(hwnd, server.sizes)
                 gui.PostMessage(hwnd, wc.WM_CLOSE, 0, 0)
                 if process.wait(timeout=10) != 0:
                     raise RuntimeError(f"Unexpected exit: {process.returncode}")
@@ -165,6 +166,10 @@ def main(exe):
                 if process.poll() is None:
                     process.kill()
                 server.shutdown()
+
+
+def main(exe):
+    run(exe, PAGE, check)
     print("PASS: live drag, viewport reflow, anchored opposite corners and release")
 
 

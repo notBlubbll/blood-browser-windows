@@ -42,7 +42,7 @@ The Windows port adds an optional `bloodSurface` parameter to `Page.startScreenc
 
 Both shells request the monitor's pixel density from the renderer. The page keeps its logical viewport and input coordinates. If either bitmap dimension would exceed 4096 pixels, the controller lowers the raster scale to fit. Blood UI aligns page and icon textures to physical pixel boundaries.
 
-Shared mode skips PNG encoding, Base64 and image transport over the socket. It still uses CPU rasterization, a memory copy and a GPU upload. A 16 ms minimum capture interval is a scheduling limit; achieved frame rate depends on page work. Canvas changes can take up to the engine's 250 ms recheck interval to be noticed. Open Page information to see the active transport. If the mapping is unavailable the engine sends a standard PNG frame. Set `BLOOD_DESKTOP_PNG=1` to force that path. Ordinary CDP clients need no changes.
+Shared mode skips PNG encoding, Base64 and image transport over the socket. For the desktop's one-frame stream, the engine compares same-size captures with the acknowledged pixels in the mapping and skips comparison when dimensions change. The controller copies the mapped bytes directly into the shell's staging buffer before acknowledging. The 16 ms capture interval includes time spent laying out and painting. CPU rasterization, memory copies and GPU upload still affect the achieved frame rate. Canvas changes can take up to the engine's 250 ms recheck interval to be noticed. Open Page information to see the active transport. If the mapping is unavailable the engine sends a standard PNG frame. Set `BLOOD_DESKTOP_PNG=1` to force that path. Ordinary CDP clients need no changes.
 
 ## Build and verify
 
@@ -58,6 +58,8 @@ With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to t
 
 `python tests/windows-buttons.py` checks DOM events, menu suppression and background links. `python tests/windows-frame.py` checks the integrated caption, window commands, fullscreen, minimum size and Escape. `python tests/windows-resize.py` checks the page pixel ratio and viewport during continuous corner drags. With Pillow installed, `python tests/theme-pixels.py` checks the colors and layout of `out\blood-ui-smoke.png` at the default window size. `python tests/windows-dpi.py` compares the same capture against a fresh engine render at the monitor's scale.
 
+With NumPy and pywin32, `python tests/windows-presentation.py` samples the fixture's client area with `PrintWindow` while another thread posts drag messages. The test tracks a viewport-relative marker on a page of text, checks for black edges and reports window and page lag in physical pixels. Sampling affects timing, so the counts describe observed widths, not display FPS.
+
 The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Material Symbols licenses in `Desktop-dependencies.txt`. To reproduce the masks, install `skia-python==144.1` and `numpy`, then run `python scripts/chromium-icons.py --check` from the repository root. Omit `--check` to regenerate. The script uses the checked-in source assets and needs no network. At a custom display scale the window uses the nearest available mask.
 
 ## Blood UI on Windows
@@ -66,7 +68,9 @@ The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Ma
 
 The [D3D12 upload implementation](https://github.com/anomalyco/blood/blob/v0.0.21/pkg/ui/win/d3d12_win.c#L837-L910) allocates a fresh texture and waits for GPU idle before and after each copy. The shell skips page uploads until a new frame arrives. `desktop/ui/buttons.c` subclasses the existing window to supply right and middle button events and Windows title bar hit testing. The pinned UI package stays unchanged.
 
-The tab layout reads the viewport width, so `pkg/ui` cannot replay it during the native Windows sizing loop. The shell captures mouse drags on resize borders and applies the latest position once per UI turn. Windows still handles title bar movement and keyboard sizing.
+The tab layout reads the viewport width, so `pkg/ui` cannot replay it during the native Windows sizing loop. The shell captures mouse drags on resize borders and applies the latest position once per UI turn. The UI thread runs one priority level above normal during capture. Windows still handles title bar movement and keyboard sizing.
+
+On DirectComposition, the shell reuses the display buffers during a drag and grows them in chunks when necessary. It paints the unused edges so Windows can expose them between frames. Layout, input and the page viewport follow the visible area. Release or cancellation restores the exact buffer size. The HWND swap-chain fallback resizes on every change because Windows stretches that surface.
 
 The controller sends one viewport change at a time. When the engine replies, it skips intermediate mouse positions and sends the latest size. While waiting, Blood clips the last page frame at its original scale and fills exposed space with the color of its top-left pixel.
 

@@ -4,6 +4,7 @@ namespace blood_desktop
 extern service Controller {
     fn attach() -> u64 = "shell_buttons_attach";
     fn apply_resize() -> u64 = "shell_apply_resize";
+    fn backing_size() -> u64 = "shell_backing_size";
     fn button() -> u64 = "shell_button_next";
     fn frame_state(start: u64) -> u64 = "shell_frame_state";
     fn icon(name: [u8], dpi: u64, color: u32, mut dst: [u8]) -> u64 = "shell_icon";
@@ -594,6 +595,23 @@ priv fn extra_button(mut s: State, scene: ui.Scene<Msg>, event: u64) {
     s.queue.push(Action { op: if down { 20 } else { 21 }, arg: bit, x: x - r.x, y: y - r.y, mods })
 }
 
+// DWM can expose a few more pixels from the previous present before the
+// next one reaches the screen. Paint the unused part of the backing too.
+priv fn pad_rect(mut fb: ui.engine.FrameBuffers, r: ui.Rect, color: u32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    fb.quads.push(ui.engine.quad(r, r, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0,
+        rgb(color), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+}
+
+priv fn pad_backing(mut fb: ui.engine.FrameBuffers, vp: ui.Size, target: ui.Size, s: State) {
+    let extra = target.w - vp.w
+    let header = header_height(s)
+    pad_rect(mut fb, ui.Rect { x: vp.w, y: 0.0, w: extra, h: 40.0 }, 0x570f13)
+    pad_rect(mut fb, ui.Rect { x: vp.w, y: 40.0, w: extra, h: header - 40.0 }, 0x6f161c)
+    pad_rect(mut fb, ui.Rect { x: vp.w, y: header, w: extra, h: vp.h - header }, s.background)
+    pad_rect(mut fb, ui.Rect { x: 0.0, y: vp.h, w: target.w, h: target.h - vp.h }, s.background)
+}
+
 priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     let window = ui.Window.open(1120.0, 760.0, "Blood Desktop", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { start_hidden: true })
     if !window.is_open() { return 2u8 }
@@ -613,6 +631,7 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
     let phase: u64 = 0
     let before: u64 = 0
     let resized = false
+    let backing: u64 = 0
     let masks: [u64; 28] = [0; 28]
     let start = std.perf.now_ns()
     scene.input_with(mut s, .Tick { now_ns: start }, draw, on)
@@ -647,6 +666,12 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
             scene.input_with(mut s, .Commit { text: move text }, draw, on)
         }
         let vp = scene.vp()
+        let surface = Controller.backing_size()
+        if surface != backing {
+            // Release can change the projection without changing the layout.
+            backing = surface
+            scene.invalidate()
+        }
         let size = page_size(vp.w, vp.h, s.panel, header_height(s))
         let result = Controller.poll(size.w.to_u64(), size.h.to_u64(), flags >> 16)
         if result == 2 { break }
@@ -656,7 +681,11 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
         }
         let kind = scene.step_host_with(s, mut window, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
-            snap_images(mut window.core.fb, vp, flags >> 16, masks)
+            let target = if backing == 0 { vp } else {
+                ui.Size { w: (backing >> 32).to_f32(), h: (backing & 0xffffffff).to_f32() }
+            }
+            snap_images(mut window.core.fb, target, flags >> 16, masks)
+            if backing != 0 { pad_backing(mut window.core.fb, vp, target, s) }
             let _ = window.present(mut scene, kind, scene.wants_frame())
             let field = ui.key("root").child("nav").child("omnibox").child("url")
             if s.popup == 0 && scene.rect_of(field) is .Some(r) {

@@ -46,7 +46,6 @@ fn main() -> eframe::Result {
             Ok(Box::new(Desktop {
                 browser: Browser::new(start, move || wake.request_repaint()),
                 texture: None,
-                rendered: 0,
                 input: Default::default(),
                 focus: false,
                 panel: None,
@@ -83,7 +82,6 @@ fn icon() -> IconData {
 struct Desktop {
     browser: Browser,
     texture: Option<TextureHandle>,
-    rendered: u64,
     input: input::Input,
     focus: bool,
     panel: Option<bool>,
@@ -403,16 +401,14 @@ impl eframe::App for Desktop {
         if let Some(text) = self.browser.clipboard.take() {
             ctx.copy_text(text);
         }
-        if let Some(p) = &self.browser.pixels {
-            if self.rendered != self.browser.frames {
-                let image = ColorImage::from_rgba_premultiplied(p.size, &p.rgba);
+        if self.browser.pixels.is_some() {
+            if let Some(image) = self.browser.read_frame(ColorImage::from_rgba_premultiplied) {
                 if let Some(tex) = &mut self.texture {
                     tex.set(image, TextureOptions::LINEAR);
                 } else {
                     self.texture =
                         Some(ctx.load_texture("viewport", image, TextureOptions::LINEAR));
                 }
-                self.rendered = self.browser.frames;
             }
         } else {
             self.texture = None;
