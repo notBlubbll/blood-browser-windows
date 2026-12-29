@@ -1,10 +1,14 @@
 # Blood Browser for Windows
 
-An experimental native Windows x64 port of [Blood Browser](https://github.com/context-dot-dev/blood-browser) with a persistent loopback CDP server. Puppeteer can navigate and capture repeatedly using one warm page.
+An experimental native Windows x64 port of [Blood Browser](https://github.com/context-dot-dev/blood-browser) with a desktop window and a persistent loopback CDP server. Puppeteer can navigate and capture repeatedly using one warm page.
 
-The [Windows build and tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52372922971) passed with upstream `658e97f`. See [Windows support and limits](docs/windows-port.md). Keep the debugging port private: a local client can control the browser and access local files. Use only with trusted content.
+The [Windows engine build and tests](https://github.com/notBlubbll/blood-browser-windows/actions/runs/52421078876) passed with upstream `658e97f`. See [Windows support and limits](docs/windows-port.md). **There is no security sandbox.** Keep the debugging port private: a local client can control the browser and access local files. Use only with trusted content.
 
-## Run on Windows
+## Blood Desktop
+
+Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https://github.com/notBlubbll/blood-browser-windows/actions/workflows/windows.yml). Extract the archive and the ZIP inside it, then open `blood-desktop.exe`. Keep the two executables together. Blood renders the pages. A native Rust/egui window displays the active tab through shared memory and provides navigation, search, bookmarks and session history. See the [desktop guide](docs/desktop.md) for builds, keyboard shortcuts, the Blood UI evaluation and limitations.
+
+## Run the CDP server separately
 
 Place the executable from the build in `out/`. Start the server in one terminal:
 
@@ -72,7 +76,7 @@ Edit `work/source/`. Existing patches are already staged there. To turn new chan
 
 ```powershell
 git -C work/source diff --check
-git -C work/source diff --binary --output=../../patches/0003-example.patch
+git -C work/source diff --binary --output=../../patches/0004-example.patch
 ```
 
 Inspect the patch and back up your edits. Restore only the edits you have exported to the staged baseline and move any new files out of the worktree. Re-run preparation, review `git -C work/source diff --cached`, then commit the patch in the parent repository. Do not commit generated source, dependencies or binaries here.

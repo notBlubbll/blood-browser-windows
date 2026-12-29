@@ -1,0 +1,496 @@
+use crate::{
+    engine::Engine,
+    surface::{self, Surface},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use eframe::egui::{self, TextureHandle, TextureOptions};
+use serde_json::{json, Value};
+use std::{collections::HashMap, env, fs, path::PathBuf};
+
+pub fn data_url(html: &str) -> String {
+    format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        STANDARD.encode(html)
+    )
+}
+pub fn home() -> String {
+    data_url(include_str!("home.html"))
+}
+
+pub fn destination(text: &str) -> Option<String> {
+    let s = text.trim();
+    if s.is_empty() || s == "blood://newtab" {
+        return Some(home());
+    }
+    if s == "about:blank" {
+        return Some(s.into());
+    }
+    if let Some((scheme, rest)) = s.split_once(':') {
+        let host_port = (scheme.contains('.') || scheme.eq_ignore_ascii_case("localhost"))
+            && rest.split('/').next()?.parse::<u16>().is_ok();
+        if !host_port
+            && !scheme.contains(char::is_whitespace)
+            && !scheme.starts_with('[')
+            && !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        {
+            return None;
+        }
+    }
+    let candidate = if s.contains("://") {
+        s.to_owned()
+    } else if s.contains('@') {
+        return None;
+    } else if !s.contains(char::is_whitespace)
+        && (s.starts_with("localhost") || s.starts_with('[') || s.contains('.'))
+    {
+        format!("https://{s}")
+    } else {
+        let mut u = url::Url::parse("https://duckduckgo.com/").unwrap();
+        u.query_pairs_mut().append_pair("q", s);
+        return Some(u.into());
+    };
+    let u = url::Url::parse(&candidate).ok()?;
+    (matches!(u.scheme(), "http" | "https")
+        && u.has_host()
+        && u.username().is_empty()
+        && u.password().is_none())
+    .then(|| u.into())
+}
+
+#[derive(Default)]
+pub struct Tab {
+    pub id: String,
+    pub sid: String,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub error: String,
+}
+
+enum Request {
+    Attach(String),
+    History(String, i64),
+    Copy,
+    Check,
+}
+
+pub struct Browser {
+    pub engine: Engine,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub address: String,
+    pub editing: bool,
+    pub size: [usize; 2],
+    pub texture: Option<TextureHandle>,
+    pub direct: bool,
+    pub frames: u64,
+    pub fatal: String,
+    pub history: Vec<String>,
+    pub bookmarks: Vec<String>,
+    pub check: Value,
+    start: String,
+    pending: HashMap<u64, Request>,
+    surface: Option<Surface>,
+}
+
+fn store() -> Option<PathBuf> {
+    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("BloodDesktop/bookmarks.json"))
+}
+
+impl Browser {
+    pub fn new(ctx: &egui::Context, start: String) -> Self {
+        let bookmarks = store()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        Self {
+            engine: Engine::launch(ctx.clone()),
+            tabs: vec![],
+            active: 0,
+            address: String::new(),
+            editing: false,
+            size: [1080, 640],
+            texture: None,
+            direct: false,
+            frames: 0,
+            fatal: String::new(),
+            history: vec![],
+            bookmarks,
+            check: Value::Null,
+            start,
+            pending: HashMap::new(),
+            surface: None,
+        }
+    }
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+    pub fn current(&self) -> String {
+        self.tab().map(|t| t.url.clone()).unwrap_or_default()
+    }
+    pub fn command(&mut self, method: &str, params: Value) -> u64 {
+        let Some(t) = self.tabs.get(self.active) else {
+            return 0;
+        };
+        if t.sid.is_empty() {
+            return 0;
+        }
+        self.engine.send(&t.sid, method, params)
+    }
+    pub fn new_tab(&mut self, url: &str) {
+        self.engine
+            .send("", "Target.createTarget", json!({"url":url}));
+    }
+    pub fn close(&mut self, index: usize) {
+        if let Some(t) = self.tabs.get(index) {
+            self.engine
+                .send("", "Target.closeTarget", json!({"targetId":t.id}));
+        }
+    }
+    pub fn go(&mut self, url: &str) {
+        self.editing = false;
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.error.clear();
+            t.loading = true;
+        }
+        self.command("Page.navigate", json!({"url":url}));
+    }
+    pub fn history_move(&mut self, delta: i64) {
+        let id = self.command("Page.getNavigationHistory", json!({}));
+        if id != 0 {
+            self.pending.insert(
+                id,
+                Request::History(self.tabs[self.active].sid.clone(), delta),
+            );
+        }
+    }
+    pub fn copy(&mut self) {
+        let id=self.command("Runtime.evaluate",json!({"expression":"(()=>{const e=document.activeElement;return e && typeof e.selectionStart==='number' ? e.value.slice(e.selectionStart,e.selectionEnd) : String(getSelection())})()","returnByValue":true}));
+        if id != 0 {
+            self.pending.insert(id, Request::Copy);
+        }
+    }
+    pub fn evaluate_check(&mut self, expr: &str) {
+        let id = self.command(
+            "Runtime.evaluate",
+            json!({"expression":expr,"returnByValue":true}),
+        );
+        if id != 0 {
+            self.pending.insert(id, Request::Check);
+        }
+    }
+    pub fn star(&mut self) {
+        let u = self.current();
+        if !is_web(&u) {
+            return;
+        }
+        if let Some(i) = self.bookmarks.iter().position(|v| v == &u) {
+            self.bookmarks.remove(i);
+        } else {
+            self.bookmarks.insert(0, u);
+        }
+        if let Some(path) = store() {
+            let save = fs::create_dir_all(path.parent().unwrap())
+                .and_then(|_| fs::write(path, serde_json::to_vec_pretty(&self.bookmarks)?));
+            if let Err(e) = save {
+                self.warn(&format!("Could not save bookmarks: {e}"))
+            }
+        }
+    }
+    pub fn resize(&mut self, size: [usize; 2]) {
+        if self.size != size {
+            self.size = size;
+            self.apply_size();
+        }
+    }
+    fn apply_size(&mut self) {
+        self.command("Emulation.setDeviceMetricsOverride",json!({"width":self.size[0],"height":self.size[1],"deviceScaleFactor":1,"mobile":false}));
+    }
+    pub fn activate(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tab().is_some_and(|t| !t.sid.is_empty()) {
+            self.command("Page.stopScreencast", json!({}));
+        }
+        self.active = i;
+        self.editing = false;
+        self.address = self.current();
+        self.texture = None;
+        self.surface = None;
+        self.direct = false;
+        if self.tabs[i].sid.is_empty() {
+            return;
+        }
+        self.engine.send(
+            "",
+            "Target.activateTarget",
+            json!({"targetId":self.tabs[i].id}),
+        );
+        self.apply_size();
+        self.surface = Surface::new();
+        let key = self
+            .surface
+            .as_ref()
+            .map(|s| s.key.clone())
+            .unwrap_or_default();
+        self.command(
+            "Page.startScreencast",
+            json!({"format":"png","maxFramesInFlight":1,"bloodSurface":key}),
+        );
+    }
+    pub fn warn(&mut self, msg: &str) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.error = msg.into();
+            t.loading = false;
+        } else {
+            self.fatal = msg.into();
+        }
+    }
+    fn location(&mut self, i: usize, u: &str) {
+        if u.is_empty() {
+            return;
+        }
+        let url = if u.starts_with("data:") && u == home() {
+            "blood://newtab"
+        } else {
+            u
+        };
+        let tab = &mut self.tabs[i];
+        if tab.url != url {
+            tab.url = url.into();
+            if is_web(url) {
+                self.history.retain(|v| v != url);
+                self.history.insert(0, url.into());
+                self.history.truncate(200);
+            }
+        }
+        if i == self.active && !self.editing {
+            self.address = url.into();
+        }
+    }
+    fn event(&mut self, ctx: &egui::Context, v: Value) {
+        let p = &v["params"];
+        let sid = v["sessionId"].as_str().unwrap_or("");
+        let tab = self
+            .tabs
+            .iter()
+            .position(|t| !sid.is_empty() && t.sid == sid);
+        let method = v["method"].as_str().unwrap_or("");
+        if let Some(id) = v["id"].as_u64() {
+            let reply = &v["result"];
+            let pending = self.pending.remove(&id);
+            if let Some(msg) = v["error"]["message"]
+                .as_str()
+                .or_else(|| reply["errorText"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if sid.is_empty() || tab == Some(self.active) {
+                    self.warn(msg)
+                }
+                return;
+            }
+            match pending {
+                Some(Request::Attach(target)) => {
+                    if let Some(i) = self.tabs.iter().position(|t| t.id == target) {
+                        let Some(session) = reply["sessionId"].as_str() else {
+                            return;
+                        };
+                        self.tabs[i].sid = session.into();
+                        self.engine.send(session, "Page.enable", json!({}));
+                        if self.active == i {
+                            self.activate(i);
+                        }
+                    }
+                }
+                Some(Request::History(session, delta)) => {
+                    let at = reply["currentIndex"].as_i64().unwrap_or(0) + delta;
+                    if let Some(entry) = reply["entries"].get(at as usize) {
+                        self.engine.send(
+                            &session,
+                            "Page.navigateToHistoryEntry",
+                            json!({"entryId":entry["id"]}),
+                        );
+                    }
+                }
+                Some(Request::Copy) => {
+                    if let Some(text) = reply["result"]["value"].as_str() {
+                        ctx.copy_text(text.to_owned());
+                    }
+                }
+                Some(Request::Check) => self.check = reply["result"]["value"].clone(),
+                None => {}
+            }
+            return;
+        }
+        match method {
+            "Desktop.ready" => {
+                self.engine.send(
+                    "",
+                    "Target.setDiscoverTargets",
+                    json!({"discover":true,"filter":[{"type":"page"}]}),
+                );
+                self.new_tab(&self.start.clone());
+            }
+            "Desktop.error" => {
+                self.fatal = v["message"].as_str().unwrap_or("Engine stopped").into()
+            }
+            "Target.targetCreated" | "Target.targetInfoChanged" => {
+                let info = &p["targetInfo"];
+                if info["type"] != "page" {
+                    return;
+                }
+                let Some(id) = info["targetId"].as_str() else {
+                    return;
+                };
+                let i = if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    i
+                } else {
+                    if method != "Target.targetCreated" {
+                        return;
+                    }
+                    let request = self.engine.send(
+                        "",
+                        "Target.attachToTarget",
+                        json!({"targetId":id,"flatten":true}),
+                    );
+                    self.pending.insert(request, Request::Attach(id.to_owned()));
+                    let i = self.tabs.len();
+                    self.tabs.push(Tab {
+                        id: id.into(),
+                        ..Tab::default()
+                    });
+                    self.activate(i);
+                    i
+                };
+                self.location(i, info["url"].as_str().unwrap_or(""));
+                self.tabs[i].title = info["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(128)
+                    .collect();
+            }
+            "Target.targetDestroyed" => {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == p["targetId"]) {
+                    self.tabs.remove(i);
+                    if self.tabs.is_empty() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else if self.active == i {
+                        self.texture = None;
+                        self.surface = None;
+                        self.activate(i.min(self.tabs.len() - 1));
+                    } else if self.active > i {
+                        self.active -= 1;
+                    }
+                }
+            }
+            "Blood.frame" | "Page.screencastFrame" => {
+                if tab == Some(self.active) {
+                    let raw = method == "Blood.frame";
+                    if raw
+                        && self.surface.as_ref().map(|s| s.key.as_str())
+                            != p["bloodSurface"].as_str()
+                    {
+                        return;
+                    }
+                    let image = if raw {
+                        self.surface.as_ref().and_then(|s| s.image(p))
+                    } else {
+                        surface::png_frame(p)
+                    };
+                    if let Some(image) = image {
+                        if let Some(tex) = &mut self.texture {
+                            tex.set(image, TextureOptions::LINEAR);
+                        } else {
+                            self.texture =
+                                Some(ctx.load_texture("viewport", image, TextureOptions::LINEAR));
+                        }
+                        self.direct = raw;
+                        self.frames += 1;
+                    } else {
+                        self.warn("Invalid browser frame");
+                    }
+                }
+                self.engine.send(
+                    sid,
+                    "Page.screencastFrameAck",
+                    json!({"sessionId":p["sessionId"]}),
+                );
+            }
+            _ => {
+                if let Some(i) = tab {
+                    match method {
+                        "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                            self.location(i, p["frame"]["url"].as_str().unwrap_or(""))
+                        }
+                        "Page.frameStartedLoading" => self.tabs[i].loading = true,
+                        "Page.frameStoppedLoading" | "Page.loadEventFired" => {
+                            self.tabs[i].loading = false
+                        }
+                        "Inspector.targetCrashed" => {
+                            self.tabs[i].error =
+                                "Page process stopped. Close this tab and open a new one.".into()
+                        }
+                        "Page.javascriptDialogOpening" => {
+                            self.engine.send(
+                                sid,
+                                "Page.handleJavaScriptDialog",
+                                json!({"accept":false}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    pub fn drain(&mut self, ctx: &egui::Context) {
+        for _ in 0..256 {
+            let Ok(v) = self.engine.events.try_recv() else {
+                return;
+            };
+            self.event(ctx, v);
+        }
+        ctx.request_repaint();
+    }
+}
+
+pub fn is_web(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn addresses_and_queries() {
+        assert_eq!(
+            destination("example.org").as_deref(),
+            Some("https://example.org/")
+        );
+        assert_eq!(
+            destination("http://example.org:8080/a").as_deref(),
+            Some("http://example.org:8080/a")
+        );
+        assert_eq!(
+            destination("rust & blood").as_deref(),
+            Some("https://duckduckgo.com/?q=rust+%26+blood")
+        );
+        assert_eq!(destination("blood://newtab"), Some(home()));
+    }
+    #[test]
+    fn refuse_credentials_and_unsupported_addresses() {
+        for s in [
+            "https://user:pass@example.org",
+            "file:///test",
+            "javascript:void(0)",
+            "Data:text/plain,hello",
+            "mailto:person@example.com",
+            "user:pass@localhost",
+            "ftp://example.org",
+        ] {
+            assert!(destination(s).is_none());
+        }
+    }
+}

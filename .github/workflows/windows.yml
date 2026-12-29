@@ -1,4 +1,4 @@
-name: Build and test Windows CLI
+name: Build and test Windows CLI and desktop
 on:
   workflow_dispatch:
     inputs:
@@ -99,3 +99,25 @@ jobs:
           if (!$result.base64.StartsWith('iVBORw0KGgo')) { throw 'Expected a Base64 PNG' }
           node tests/windows-cdp.mjs $browser
           node tests/windows-lifecycle.mjs $browser
+
+  desktop:
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cli-candidate
+          path: candidate
+      - name: Build, unit-test and package the native window
+        shell: pwsh
+        run: ./scripts/build-desktop.ps1 -EngineDir candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-desktop-windows-x64
+          path: out/blood-desktop-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
