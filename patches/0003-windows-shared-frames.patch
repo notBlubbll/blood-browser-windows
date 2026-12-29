@@ -2,7 +2,7 @@ diff --git a/packaging/windows/cdp_socket.c b/packaging/windows/cdp_socket.c
 index f93925f..dcb034a 100644
 --- a/packaging/windows/cdp_socket.c
 +++ b/packaging/windows/cdp_socket.c
-@@ -19,6 +19,29 @@
+@@ -19,6 +19,32 @@
  #include <windows.h>
  #include <stdint.h>
  #include <limits.h>
@@ -11,7 +11,7 @@ index f93925f..dcb034a 100644
 +// Only write to the desktop host's private namespace in this logon session.
 +// The mapping is owned by the host. A failed transfer falls back to CDP PNG.
 +int __cdecl bb_frame(const unsigned char *key, uint64_t len,
-+                     const unsigned char *pixels, uint64_t size) {
++                     const unsigned char *pixels, uint64_t size, int compare) {
 +    if (len != 32 || !size || size > 4096ull * 4096 * 4) return 0;
 +    char name[64] = "Local\\BloodFrame-";
 +    for (unsigned i = 0; i < 32; ++i) {
@@ -19,15 +19,18 @@ index f93925f..dcb034a 100644
 +        if (!(('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))) return 0;
 +    }
 +    memcpy(name + strlen(name), key, 32);
-+    HANDLE mapping = OpenFileMappingA(FILE_MAP_WRITE, FALSE, name);
++    HANDLE mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
 +    if (!mapping) return 0;
-+    void *view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, (SIZE_T)size);
++    void *view = MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)size);
++    int result = 0;
 +    if (view) {
-+        memcpy(view, pixels, (size_t)size);
++        // Only compare against an acknowledged frame of identical dimensions.
++        result = compare && !memcmp(view, pixels, (size_t)size) ? 2 : 1;
++        if (result == 1) memcpy(view, pixels, (size_t)size);
 +        UnmapViewOfFile(view);
 +    }
 +    CloseHandle(mapping);
-+    return view != NULL;
++    return result;
 +}
  
  #define BB_MAX_FD 65535
@@ -40,9 +43,9 @@ index 2730035..ac56f80 100644
  namespace app
  
  priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
-+    fn frame(key: [u8], pixels: [u8]) -> bool {
-+        if std.os.target() is .Windows { return Sys.win_frame(key, pixels) == 1 }
-+        false
++    fn frame(key: [u8], pixels: [u8], compare: i32) -> i32 {
++        if std.os.target() is .Windows { return Sys.win_frame(key, pixels, compare) }
++        0
 +    }
      fn send(bytes: [u8]) -> bool { write_full(bytes) }
      fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { line_read(mut line, rest, mut wire) }
@@ -55,7 +58,7 @@ index 98333ee..f80b904 100644
  /// The controller may send complete replies on the existing private wire.
  /// No general syscall or file descriptor authority enters the page loop.
  priv service Replies {
-+    fn frame(key: [u8], pixels: [u8]) -> bool;
++    fn frame(key: [u8], pixels: [u8], compare: i32) -> i32;
      fn send(bytes: [u8]) -> bool;
      /// Take the commands that have come.
      fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>);
@@ -63,15 +66,17 @@ diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
 index 2a1e5a5..d8e072d 100644
 --- a/pkg/app/cdp_screencast.blood
 +++ b/pkg/app/cdp_screencast.blood
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,9 @@
  namespace app
  
  priv struct Cast {
 +    surface: str = ""
++    last_w: u32 = 0
++    last_h: u32 = 0
      session: u32
      jpeg: bool
      quality: u32
-@@ -33,7 +34,9 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
+@@ -33,7 +36,9 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
              if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
              c.casts.retain { x => x.session != session }
              if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
@@ -81,7 +86,7 @@ index 2a1e5a5..d8e072d 100644
                  session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
                  width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
                  every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
-@@ -66,21 +69,25 @@ priv fn page_marks(mut p: web.Page) -> u64 {
+@@ -66,21 +71,31 @@ priv fn page_marks(mut p: web.Page) -> u64 {
  }
  
  /// Take the pictures that are due. Returns when to look again, `std.u64.MAX` when nobody watches.
@@ -98,9 +103,15 @@ index 2a1e5a5..d8e072d 100644
 +        let direct = x.surface.len() == 32
 +        let interval: u64 = if direct { 16_000_000 } else { CAST_GAP }
 +        gap = std.num.min(gap, interval)
-+        if x.waiting >= x.most || direct && x.waiting > 0 || now < x.at + interval { continue }
++        if x.waiting >= x.most || direct && x.waiting > 0 { continue }
++        if now < x.at + interval {
++            if direct { gap = std.num.min(gap, x.at + interval - now) }
++            continue
++        }
          if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
          cast_one(mut c, mut p, i, marks)
++        // Count layout and paint towards the next desktop frame's budget.
++        if direct { c.casts[i].at = now }
      }
 -    now + CAST_GAP
 +    now + gap
@@ -111,12 +122,31 @@ index 2a1e5a5..d8e072d 100644
      // A turn may have changed the DOM without reading geometry. The
      // renderer consumes an existing layout; don't paint the last one and
      // then mark the new version as seen.
-@@ -103,6 +110,15 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
-     c.casts[i].hash = hash
-     c.casts[i].seen += 1
-     if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
-+    // The client copies the bitmap before acknowledging; one frame may be outstanding.
-+    if c.casts[i].surface.len() == 32 && Replies.frame(c.casts[i].surface, px) {
+@@ -98,11 +113,29 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     c.casts[i].at = std.perf.now_ns()
+     c.casts[i].marks = marks
+     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
+-    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+-    if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
+-    c.casts[i].hash = hash
+-    c.casts[i].seen += 1
+-    if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
++    let direct = c.casts[i].surface.len() == 32
++    let same = c.casts[i].every == 1 && w == c.casts[i].last_w && h == c.casts[i].last_h
++    // A one-frame surface already holds the previous pixels. Avoid hashing
++    // the entire raster for each resize, animation or scroll.
++    if !direct || c.casts[i].every != 1 {
++        let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
++        if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
++        c.casts[i].hash = hash
++        c.casts[i].seen += 1
++        if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
++    }
++    let status = if direct { Replies.frame(c.casts[i].surface, px, if same { 1 } else { 0 }) } else { 0 }
++    if status == 2 { return }
++    c.casts[i].last_w = if status == 1 { w } else { 0 }
++    c.casts[i].last_h = if status == 1 { h } else { 0 }
++    if status == 1 {
 +        c.casts[i].sent += 1
 +        c.casts[i].waiting += 1
 +        let session = c.casts[i].session
@@ -136,7 +166,7 @@ index d8b00af..8031e42 100644
  /// descriptor numbers.
  pub shareable extern service Sys {
 +    @target(os: "windows")
-+    fn win_frame(key: [u8], pixels: [u8]) -> i32 = "bb_frame";
++    fn win_frame(key: [u8], pixels: [u8], compare: i32) -> i32 = "bb_frame";
      @target(os: "windows")
      fn win_spawn(port: i32) -> i32 = "bb_spawn";
      @target(os: "windows")
