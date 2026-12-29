@@ -51,6 +51,19 @@ try {
   await page.evaluate(() => document.body.style.overflow = 'visible');
   await page.evaluate(() => document.body.style.height = '100px');
   assert.deepEqual(await size(), [640,400,640,400]);
+  const nested = () => page.evaluate(() => {
+    const box = document.querySelector('section');
+    return [box.clientWidth, box.clientHeight, box.firstChild.offsetWidth];
+  });
+  await page.evaluate(() => {
+    document.body.innerHTML = '<section style="width:220px;height:80px;overflow:auto"><div style="height:600px"></div></section>';
+  });
+  assert.deepEqual(await nested(), [202,80,202]);
+  await page.evaluate(() => document.querySelector('section div').style.width = '210px');
+  assert.deepEqual(await nested(), [202,62,210]);
+  await page.evaluate(() => document.querySelector('section').style.scrollbarWidth = 'none');
+  assert.deepEqual(await nested(), [220,80,210]);
+  await page.evaluate(() => document.body.innerHTML = '');
   await page.evaluate(() => document.body.style.height = '3000px');
   assert.deepEqual(await size(), [640,400,622,400]);
   await set({...classic, bloodOverlay:true});

@@ -1,0 +1,301 @@
+diff --git a/pkg/engine/web/geom_boxes.blood b/pkg/engine/web/geom_boxes.blood
+index f7e9f56..3d998b4 100644
+--- a/pkg/engine/web/geom_boxes.blood
++++ b/pkg/engine/web/geom_boxes.blood
+@@ -403,7 +403,7 @@ pub fn Element_client_height(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+     if viewport { return whole(rt.host.view.size.h) }
+     if !has_padding_box(rt.host, b) { return 0 }
+     let x: view layout.LBox = rt.host.view.tree.boxes[b]
+-    whole((x.h - x.border.t - x.border.b)/local_zoom(rt.host,this))
++    whole(x.client_height()/local_zoom(rt.host,this))
+ }
+ pub fn Element_client_left(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+     let b = fresh_box(mut rt.host, this)
+diff --git a/pkg/engine/web/geom_scroll.blood b/pkg/engine/web/geom_scroll.blood
+index d49d6cb..6264850 100644
+--- a/pkg/engine/web/geom_scroll.blood
++++ b/pkg/engine/web/geom_scroll.blood
+@@ -46,7 +46,7 @@ priv fn size_of(h: Host, s: Scroller) -> (base.Size, base.Size) {
+         }
+         .Box(n) => {
+             let x: view layout.LBox = h.view.tree.boxes[h.view.tree.of_node[n.ix]]
+-            let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
++            let port = base.Size { w: x.client_width(), h: x.client_height() }
+             (base.Size { w: std.f32.max(x.scroll_w, port.w), h: std.f32.max(x.scroll_h, port.h) }, port)
+         }
+     }
+@@ -242,7 +242,7 @@ priv fn scroll_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
+     if !has_padding_box(h, b) { return (0, 0) }
+     let x: view layout.LBox = h.view.tree.boxes[b]
+     let z = local_zoom(h,n)
+-    (whole(std.f32.max(x.scroll_w, x.client_width())/z), whole(std.f32.max(x.scroll_h, x.h - x.border.t - x.border.b)/z))
++    (whole(std.f32.max(x.scroll_w, x.client_width())/z), whole(std.f32.max(x.scroll_h, x.client_height())/z))
+ }
+ 
+ priv fn scroll_by_options(mut rt: js.Runtime, s: Scroller, o: ScrollToOptions, by: bool) -> js.Value {
+@@ -359,7 +359,7 @@ priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block:
+         if m.is_some() && h.view.tree.boxes[at].pseudo is .None && scroll_container(h, m) {
+             let c = rect_of_box(h, at)
+             let x: view layout.LBox = h.view.tree.boxes[at]
+-            let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
++            let port = base.Size { w: x.client_width(), h: x.client_height() }
+             let now = scroll_offset(h, .Box(m))
+             let left = r.x - c.x - x.scroll_edges().l + now.x
+             let top = r.y - c.y - x.border.t + now.y
+diff --git a/pkg/engine/web/geom_snap.blood b/pkg/engine/web/geom_snap.blood
+index 45e1feb..b72466c 100644
+--- a/pkg/engine/web/geom_snap.blood
++++ b/pkg/engine/web/geom_snap.blood
+@@ -85,7 +85,7 @@ priv fn snap_areas(h: Host, s: Scroller, kind: SnapType, boxes: [u32]) -> (Vec<S
+         let at = h.view.tree.of_node[n.ix]
+         let c = rect_of_box(h, at)
+         let x: view layout.LBox = h.view.tree.boxes[at]
+-        port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
++        port = base.Size { w: x.client_width(), h: x.client_height() }
+         shift = base.Point { x: now.x - c.x - x.scroll_edges().l, y: now.y - c.y - x.border.t }
+     }
+     let pad = scroll_padding(h, me, port)
+diff --git a/pkg/engine/web/observe_resize.blood b/pkg/engine/web/observe_resize.blood
+index dd12d71..f7c73b9 100644
+--- a/pkg/engine/web/observe_resize.blood
++++ b/pkg/engine/web/observe_resize.blood
+@@ -64,7 +64,7 @@ priv fn measure(h: Host, n: base.NodeId) -> Measured {
+         rect: base.Rect {
+             x: x.padding.l, y: x.padding.t
+             w: std.f32.max(x.w - x.border.l - x.border.r - x.gutter_l - x.gutter_r - x.padding.l - x.padding.r, 0.0)
+-            h: std.f32.max(x.h - x.border.t - x.border.b - x.padding.t - x.padding.b, 0.0)
++            h: std.f32.max(x.client_height() - x.padding.t - x.padding.b, 0.0)
+         }
+         border: base.Size { w: x.w, h: x.h }, vertical
+     }
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index 63530d5..1605b28 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -230,14 +230,27 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+             // Classic bars consume layout space. Start without automatic
+             // gutters on every new layout, then account for cross-axis overflow.
+             if h.bar_width > 0.0 && !h.bar_overlay && h.view.parent == NO_SLOT {
+-                for _axis in 0..2 {
+-                    let .Some(bar) = h.scroll_bar(0) else { break }
+-                    let reserved = h.view.tree.boxes[0].border.r
+-                    let w = std.f32.max(1.0,h.view.size.w - std.f32.max(0.0,bar.style.width-reserved))
+-                    let height = std.f32.max(1.0,h.view.size.h - bar.style.height)
+-                    if w >= opts.viewport.w && height >= opts.viewport.h { break }
+-                    opts.viewport.w = std.f32.min(opts.viewport.w,w)
+-                    opts.viewport.h = std.f32.min(opts.viewport.h,height)
++                for _axis in 0..3 {
++                    let changed = false
++                    if h.scroll_bar(0) is .Some(bar) {
++                        let reserved = h.view.tree.boxes[0].border.r
++                        let w = std.f32.max(1.0,h.view.size.w - std.f32.max(0.0,bar.style.width-reserved))
++                        let height = std.f32.max(1.0,h.view.size.h - bar.style.height)
++                        changed = w < opts.viewport.w || height < opts.viewport.h
++                        opts.viewport.w = std.f32.min(opts.viewport.w,w)
++                        opts.viewport.h = std.f32.min(opts.viewport.h,height)
++                    }
++                    for i in 1u32..h.view.tree.boxes.len().to_u32() {
++                        if !bar_candidate(h,i) { continue }
++                        let .Some(bar) = h.scroll_bar(i) else { continue }
++                        let x: view layout.LBox = h.view.tree.boxes[i]
++                        if bar.style.width <= x.gutter_r && bar.style.height <= x.gutter_b { continue }
++                        opts.scroll_gutters.insert(bar.node,base.Size {
++                            w:std.f32.max(x.gutter_r,bar.style.width),h:std.f32.max(x.gutter_b,bar.style.height)
++                        })
++                        changed = true
++                    }
++                    if !changed { break }
+                     h.view.tree = layout.run(h.doc,h.view.styles,mut h.db,sizes,opts)
+                 }
+             }
+@@ -260,7 +273,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+                 if box == layout.NONE { continue }
+                 let b = h.view.tree.boxes[box]
+                 let w = b.client_width() - b.padding.l - b.padding.r
+-                let height = b.h - b.border.t - b.border.b - b.padding.t - b.padding.b
++                let height = b.client_height() - b.padding.t - b.padding.b
+                 // Queries and cq units see an inline-size container's other
+                 // axis nowhere. Its content changes that all the time: don't
+                 // style the whole document again for it.
+@@ -298,10 +311,7 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+         h.view.scroll_boxes.clear()
+         h.view.scroll_boxes.push(0)
+         for i in 1u32..h.view.tree.boxes.len().to_u32() {
+-            let x: view layout.LBox = h.view.tree.boxes[i]
+-            if x.node.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[x.node.ix] != i || x.style >= h.view.styles.pool.len() { continue }
+-            let style: view css.ComputedStyle = h.view.styles.pool[x.style]
+-            if !(style.overflow_x is .Auto | .Scroll || style.overflow_y is .Auto | .Scroll) { continue }
++            if !bar_candidate(h,i) { continue }
+             if h.scroll_bar(i).is_some() { h.view.scroll_boxes.push(i) }
+             if h.view.scroll_boxes.len() >= 512 { break }
+         }
+@@ -311,6 +321,13 @@ priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) ->
+     true
+ }
+ 
++priv fn bar_candidate(h:Host,i:u32) -> bool {
++    let x: view layout.LBox = h.view.tree.boxes[i]
++    if x.node.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[x.node.ix] != i || x.style >= h.view.styles.pool.len() { return false }
++    let style: view css.ComputedStyle = h.view.styles.pool[x.style]
++    style.overflow_x is .Auto | .Scroll || style.overflow_y is .Auto | .Scroll
++}
++
+ priv fn box_limit(h:Host) -> u64 {
+     // A tree that scripts made huge has used most of what a page may have.
+     if h.doc.nodes.len() > 600_000 { 100_000 } else { 250_000 }
+diff --git a/pkg/layout/compare.blood b/pkg/layout/compare.blood
+index fa5cb7c..6428bb3 100644
+--- a/pkg/layout/compare.blood
++++ b/pkg/layout/compare.blood
+@@ -18,7 +18,7 @@ priv fn same_geometry(a:LBox,b:LBox) -> bool {
+     a.node == b.node && a.kind == b.kind && a.pseudo == b.pseudo &&
+     a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h &&
+     a.border == b.border && a.padding == b.padding && a.margin == b.margin &&
+-    a.gutter_l == b.gutter_l && a.gutter_r == b.gutter_r &&
++    a.gutter_l == b.gutter_l && a.gutter_r == b.gutter_r && a.gutter_b == b.gutter_b &&
+     a.scroll_back == b.scroll_back && a.scrolls_left == b.scrolls_left && a.scroll_w == b.scroll_w && a.scroll_h == b.scroll_h &&
+     same(a.baseline,b.baseline) && same(a.last_baseline,b.last_baseline) &&
+     a.row == b.row && a.col == b.col && a.row_span == b.row_span && a.col_span == b.col_span
+diff --git a/pkg/layout/flow.blood b/pkg/layout/flow.blood
+index a9b50e4..05a0e2c 100644
+--- a/pkg/layout/flow.blood
++++ b/pkg/layout/flow.blood
+@@ -759,7 +759,7 @@ pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch
+     // A stable gutter consumes available width, not extra border-box
+     // width. Apply it only after resolving the outer size.
+     let iw = fmax(w - c.bp_x(b) - c.t.boxes[b].gutter_l - c.t.boxes[b].gutter_r, 0.0)
+-    let ih = if own.is_nan() { own } else { fmax(own - bp, 0.0) }
++    let ih = if own.is_nan() { own } else { fmax(own - bp - c.t.boxes[b].gutter_b, 0.0) }
+     let ph = if h.is_nan() && !loose || def { ih } else { std.f32.NAN }
+     // Shares of a cell's height wait for the height it ends up with.
+     if h.is_nan() && kind is .TableCell && c.tx(b).mode is .HorizontalTb { ph = std.f32.NAN }
+@@ -821,6 +821,7 @@ pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch
+         content += above
+     }
+     if contained { content = c.ls[i].room.h }
++    if own.is_nan() { content += c.t.boxes[b].gutter_b }
+     // Layout containment hides the baseline.
+     if c.ls[i].contain & 2 != 0 {
+         c.t.boxes[b].baseline = std.f32.NAN
+diff --git a/pkg/layout/reuse.blood b/pkg/layout/reuse.blood
+index 2f01482..f4fd323 100644
+--- a/pkg/layout/reuse.blood
++++ b/pkg/layout/reuse.blood
+@@ -31,6 +31,7 @@ priv struct Made {
+     col_span:u32
+     gutter_l:f32
+     gutter_r:f32
++    gutter_b:f32
+     border:base.Edges
+     nat:Replaced
+ }
+@@ -68,7 +69,7 @@ priv fn capture(c:Ctx,s:css.Styles,replaced:Map<u32,Replaced>) -> Shared {
+         let w = c.w[i]
+         made.push(Made { kind:b.kind,pseudo:b.pseudo,inline_level:b.inline_level,sign:w.sign,
+             node:b.node.ix,parent:b.parent,first:b.first,next:b.next,origin:b.origin,cb:w.cb,flags:w.flags,
+-            row_span:b.row_span,col_span:b.col_span,gutter_l:b.gutter_l,gutter_r:b.gutter_r,border:b.border,nat:w.nat })
++            row_span:b.row_span,col_span:b.col_span,gutter_l:b.gutter_l,gutter_r:b.gutter_r,gutter_b:b.gutter_b,border:b.border,nat:w.nat })
+         style_of.push(w.ls)
+         box_style.push(b.style)
+     }
+diff --git a/pkg/layout/run.blood b/pkg/layout/run.blood
+index f57ecaf..8631d47 100644
+--- a/pkg/layout/run.blood
++++ b/pkg/layout/run.blood
+@@ -49,6 +49,15 @@ priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, m
+         }
+     }
+     c.build(mut builder,doc,styles,replaced)
++    o.scroll_gutters.for_each { node, size =>
++        if node < c.t.of_node.len() {
++            let b = c.t.of_node[node]
++            if b != NONE {
++                c.t.boxes[b].gutter_r = fmax(c.t.boxes[b].gutter_r,size.w)
++                c.t.boxes[b].gutter_b = size.h
++            }
++        }
++    }
+     c.t.generated.for_each { b, item =>
+         if o.generated.lookup((c.t.boxes[b].style,item)) is .Some(size) { c.w[b].nat = size }
+     }
+@@ -377,7 +386,7 @@ priv fn stick(mut c:Ctx,b:u32) {
+     if a == NONE { return }
+     let port = c.t.boxes[a]
+     let w = port.client_width()
+-    let h = port.h - port.border.t - port.border.b
++    let h = port.client_height()
+     let sides = base.Edges { t:inset(c,b,0,h),r:inset(c,b,1,w),b:inset(c,b,2,h),l:inset(c,b,3,w) }
+     // Kept away from the padding of the region it scrolls in, too.
+     if a != 0 && !c.has(a,W_VIEWPORT_OVERFLOW) { sides = base.Edges { t:sides.t + port.padding.t,r:sides.r + port.padding.r,b:sides.b + port.padding.b,l:sides.l + port.padding.l } }
+@@ -539,7 +548,7 @@ priv fn overflow(mut c: Ctx, styles: css.Styles) {
+ priv fn settle_overflow(mut c: Ctx, b: u32, left: f32, top: f32) {
+     let x = c.t.boxes[b]
+     if x.scroll_back & 1 != 0 { c.t.boxes[b].scroll_w = x.client_width() + fmax(0.0,left) }
+-    if x.scroll_back & 2 != 0 { c.t.boxes[b].scroll_h = fmax(0.0,x.h - x.border.t - x.border.b) + fmax(0.0,top) }
++    if x.scroll_back & 2 != 0 { c.t.boxes[b].scroll_h = x.client_height() + fmax(0.0,top) }
+ }
+ 
+ /// Elision is paint-only. Keep the text, original fragment rectangles and scrollable
+diff --git a/pkg/layout/tree.blood b/pkg/layout/tree.blood
+index eedd6a9..fb29d40 100644
+--- a/pkg/layout/tree.blood
++++ b/pkg/layout/tree.blood
+@@ -45,6 +45,7 @@ pub struct LBox {
+     /// Reserved space inside the border, not part of the specified padding.
+     pub gutter_l: f32 = 0.0
+     pub gutter_r: f32 = 0.0
++    pub gutter_b: f32 = 0.0
+     /// An RTL horizontal scrollport starts at its right edge.
+     pub scrolls_left: bool = false
+     /// Size of the scrollable content, at least the padding box.
+@@ -74,7 +75,7 @@ pub struct LBox {
+ /// Offsets from the border box to the scrolling padding box.
+ @inline
+ pub fn LBox.scroll_edges(x:LBox) -> base.Edges {
+-    base.Edges { l:x.border.l + x.gutter_l,r:x.border.r + x.gutter_r,t:x.border.t,b:x.border.b }
++    base.Edges { l:x.border.l + x.gutter_l,r:x.border.r + x.gutter_r,t:x.border.t,b:x.border.b + x.gutter_b }
+ }
+ 
+ @inline
+@@ -82,6 +83,11 @@ pub fn LBox.client_width(x:LBox) -> f32 {
+     fmax(0.0,x.w - x.border.l - x.border.r - x.gutter_l - x.gutter_r)
+ }
+ 
++@inline
++pub fn LBox.client_height(x:LBox) -> f32 {
++    fmax(0.0,x.h - x.border.t - x.border.b - x.gutter_b)
++}
++
+ /// One line box, relative to the border box of the block that owns it.
+ @derive(Copy, Eq, Show)
+ pub struct Line { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub baseline: f32, pub from: u32, pub to: u32 }
+@@ -181,6 +187,8 @@ pub fn Tree.was_control(t:Tree, at:u32) -> bool {
+ pub struct Replaced { pub w: f32, pub h: f32, pub ratio: f32 }
+ 
+ pub struct Options {
++    /// Automatic desktop gutters measured on the preceding layout pass.
++    pub scroll_gutters: Map<u32,base.Size> = Map.new()
+     /// Keep solver inputs from the first solve on: scripts will ask again.
+     pub retain: bool = false
+     /// Retain line solutions in addition to measured inputs on reflow.
+@@ -223,7 +231,7 @@ pub fn Tree.scroll_to(mut t:Tree,b:u32,x:f32,y:f32) {
+     if b >= t.boxes.len() { return }
+     let box = t.boxes[b]
+     let w = box.client_width()
+-    let h = box.h - box.border.t - box.border.b
++    let h = box.client_height()
+     let my = fmax(0.0,box.scroll_h - h)
+     t.boxes[b].scroll_x = t.clamp_scroll_x(b,x,box.scroll_w - w)
+     t.boxes[b].scroll_y = if box.scroll_back & 2 != 0 { fmin(0.0,fmax(sane(y),-my)) } else { fmax(0.0,fmin(sane(y),my)) }
+diff --git a/pkg/paint/render.blood b/pkg/paint/render.blood
+index e1e328a..c37d8f5 100644
+--- a/pkg/paint/render.blood
++++ b/pkg/paint/render.blood
+@@ -248,6 +248,7 @@ priv fn overflow_box(v: View, b: u32) -> RBox {
+     let edge = snapped_border(v,b)
+     edge.l += v.tree.boxes[b].gutter_l
+     edge.r += v.tree.boxes[b].gutter_r
++    edge.b += v.tree.boxes[b].gutter_b
+     let round = shrink(radii(v.css, s, border_box(v, b), r), edge)
+     if s.overflow_x is .Visible || s.overflow_y is .Visible {
+         return plain(clip_axes(s, rect(0.0 - FAR, 0.0 - FAR, 2.0 * FAR, 2.0 * FAR), round.r))
