@@ -45,6 +45,98 @@ fn opacity(color: u32, alpha: f32) -> u32 {
     (color & 0x00ff_ffff) | ((((color >> 24) as f32 * alpha).round() as u32) << 24)
 }
 
+#[derive(Clone, Copy)]
+struct Contrast {
+    foreground: u32,
+    disabled: u32,
+    background: u32,
+    highlight: u32,
+}
+
+fn system_contrast() -> Option<Contrast> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{
+            GetSysColor, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+        },
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+        },
+    };
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: 0,
+        lpszDefaultScheme: std::ptr::null_mut(),
+    };
+    // SAFETY: SPI_GETHIGHCONTRAST writes exactly the sized HIGHCONTRASTW.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            (&mut hc as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    if ok == 0 || hc.dwFlags & HCF_HIGHCONTRASTON == 0 {
+        return None;
+    }
+    let rgb = |index| {
+        // SAFETY: GetSysColor takes a predefined system color index.
+        let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+        u32::from_be_bytes([255, r, g, b])
+    };
+    Some(Contrast {
+        foreground: rgb(COLOR_BTNTEXT),
+        disabled: rgb(COLOR_GRAYTEXT),
+        background: rgb(COLOR_BTNFACE),
+        highlight: rgb(COLOR_HIGHLIGHT),
+    })
+}
+
+// NativeThemeBase::GetContrastingColorForScrollbarPart does two passes:
+// first distinguish the interaction state, then prioritize track contrast.
+fn luminance(color: u32) -> f32 {
+    let channel = |byte: u8| {
+        let v = f32::from(byte) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let [_, r, g, b] = color.to_be_bytes();
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+fn contrast_blend(fg: u32, bg: u32, ratio: f32) -> u32 {
+    let l = luminance(bg);
+    let target: u32 = if l < 0.21169204 {
+        0xffffffff
+    } else {
+        0xff202124
+    };
+    let mut low = 0;
+    let mut high = 256;
+    let mut best = target;
+    while low < high {
+        let a = (low + high) / 2;
+        let mut bytes = fg.to_be_bytes();
+        bytes[0] = 255;
+        for (c, t) in bytes[1..].iter_mut().zip(&target.to_be_bytes()[1..]) {
+            *c = ((u32::from(*c) * (255 - a) + u32::from(*t) * a + 127) / 255) as u8;
+        }
+        let candidate = u32::from_be_bytes(bytes);
+        let other = luminance(candidate);
+        if (l.max(other) + 0.05) / (l.min(other) + 0.05) >= ratio {
+            high = a;
+            best = candidate;
+        } else {
+            low = a + 1;
+        }
+    }
+    best
+}
+
 // Use the local Windows font only. The package does not redistribute glyphs.
 fn fluent_icons() -> Option<&'static FontVec> {
     static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
@@ -191,33 +283,60 @@ impl Bar {
         down: Option<Part>,
         overlay: bool,
         alpha: f32,
+        system: Option<Contrast>,
     ) {
         if alpha <= 0. {
             return;
         }
-        let (normal, active, track, idle) = if self.dark {
+        let (normal, active, track, idle) = if let Some(c) = system {
+            (c.foreground, c.highlight, c.background, c.foreground)
+        } else if self.dark {
             (0xff9f9f9f, 0xffd1d1d1, 0xff2c2c2c, 0x8bffffff)
         } else {
             (0xff8b8b8b, 0xff636363, 0xfffcfcfc, 0x72000000)
         };
         let minimal = overlay && hover.is_none() && down.is_none();
+        let colors = self.colors.filter(|_| system.is_none());
         let ink = |part| {
-            let foreground = if hover == Some(part) || down == Some(part) {
+            let hot = hover == Some(part) || down == Some(part);
+            let foreground = if let Some((fg, bg)) = colors {
+                if hot && fg >> 24 != 0 {
+                    contrast_blend(contrast_blend(fg, fg, 1.8), bg, 3.)
+                } else {
+                    fg
+                }
+            } else if hot {
                 active
             } else if minimal {
                 idle
             } else {
                 normal
             };
-            opacity(self.colors.map_or(foreground, |colors| colors.0), alpha)
+            opacity(foreground, alpha)
         };
         if !minimal {
             let inset = if overlay { 1. } else { 0. };
-            let bg = opacity(self.colors.map_or(track, |colors| colors.1), alpha);
+            let bg = opacity(colors.map_or(track, |colors| colors.1), alpha);
             let width = self.thickness - 2. * inset;
+            let border = if system.is_some() {
+                fill(
+                    out,
+                    self.rect(inset, inset, self.length - 2. * inset, width),
+                    opacity(normal, alpha),
+                    if overlay { width / 2. } else { 0. },
+                );
+                1.
+            } else {
+                0.
+            };
             fill(
                 out,
-                self.rect(inset, inset, self.length - 2. * inset, width),
+                self.rect(
+                    inset + border,
+                    inset + border,
+                    self.length - 2. * (inset + border),
+                    width - 2. * border,
+                ),
                 bg,
                 if overlay { width / 2. } else { 0. },
             );
@@ -234,7 +353,10 @@ impl Bar {
                 let color = if enabled {
                     ink(part)
                 } else {
-                    opacity(self.colors.map_or(normal, |c| c.0), alpha)
+                    opacity(
+                        system.map_or_else(|| colors.map_or(normal, |c| c.0), |c| c.disabled),
+                        alpha,
+                    )
                 };
                 self.arrow(out, forward, enabled && down == Some(part), color, inset);
             }
@@ -581,11 +703,12 @@ impl Scrollbars {
             return false;
         }
         self.marks.clear();
+        let system = system_contrast();
         for b in &self.bars {
             let hovered = hot.filter(|h| h.0 == b.id).map(|h| h.1);
             let down = self.press.filter(|p| p.id == b.id).map(|p| p.part);
             let alpha = self.alpha(b.id.node, now);
-            b.paint(&mut self.marks, hovered, down, self.overlay, alpha);
+            b.paint(&mut self.marks, hovered, down, self.overlay, alpha, system);
         }
         true
     }
@@ -672,7 +795,7 @@ mod tests {
     fn fluent_paint_and_minimal_overlay() {
         let mut b = Bar::parse(&fixture()["bars"][0], true).unwrap();
         let mut marks = vec![];
-        b.paint(&mut marks, None, None, false, 1.);
+        b.paint(&mut marks, None, None, false, 1., None);
         assert_eq!(marks[0].rect, [785., 0., 15., 585.]);
         assert_eq!(marks[0].color, 0xfffcfcfc);
         assert_eq!(marks.last().unwrap().rect, [788., 18., 9., 134.]);
@@ -680,14 +803,40 @@ mod tests {
         assert_eq!(marks.last().unwrap().radius, 4.5);
         marks.clear();
         b.dark = true;
-        b.paint(&mut marks, Some(Part::Thumb), None, false, 1.);
+        b.paint(&mut marks, Some(Part::Thumb), None, false, 1., None);
         assert_eq!(marks[0].color, 0xff2c2c2c);
         assert_eq!(marks.last().unwrap().color, 0xffd1d1d1);
         marks.clear();
-        b.paint(&mut marks, None, None, true, 1.);
+        b.paint(&mut marks, None, None, true, 1., None);
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].rect, [793., 18., 4., 134.]);
         assert_eq!(marks[0].color, 0x8bffffff);
+    }
+
+    #[test]
+    fn author_and_system_colors() {
+        let mut b = Bar::parse(&fixture()["bars"][0], true).unwrap();
+        let mut marks = vec![];
+        b.colors = Some((0xff808080, 0xfffcfcfc));
+        b.paint(&mut marks, None, None, false, 1., None);
+        assert_eq!(marks.last().unwrap().color, 0xff808080);
+        marks.clear();
+        b.paint(&mut marks, Some(Part::Thumb), None, false, 1., None);
+        let active = marks.last().unwrap().color;
+        assert_ne!(active, 0xff808080);
+        assert!((luminance(0xfffcfcfc) + 0.05) / (luminance(active) + 0.05) >= 3.);
+        let system = Contrast {
+            foreground: 0xffffffff,
+            disabled: 0xff999999,
+            background: 0xff000000,
+            highlight: 0xffffff00,
+        };
+        marks.clear();
+        b.paint(&mut marks, None, Some(Part::Thumb), false, 1., Some(system));
+        assert_eq!(marks[0].color, system.foreground);
+        assert_eq!(marks[1].color, system.background);
+        assert_eq!(marks[1].rect, [786., 1., 13., 583.]);
+        assert_eq!(marks.last().unwrap().color, system.highlight);
     }
 
     #[test]

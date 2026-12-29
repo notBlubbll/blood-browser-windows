@@ -36,6 +36,31 @@ try {
   const classic = {bloodScrollbarWidth:18, bloodScrollbarThin:9};
   await set(classic);
   assert.deepEqual(await size(), [640,400,622,400]);
+  // A solid background may not produce a second PNG. The geometry channel
+  // must still report a new offset, and an obsolete loader must do nothing.
+  const nextBars = () => new Promise((ok, fail) => {
+    timer = setTimeout(() => fail(Error('No Blood.scrollbars event')), 5000);
+    cdp.once('Blood.scrollbars', event => { clearTimeout(timer); ok(event); });
+  });
+  cdp.on('Page.screencastFrame', ({sessionId}) => {
+    cdp.send('Page.screencastFrameAck', {sessionId}).catch(() => {});
+  });
+  const first = nextBars();
+  await cdp.send('Page.startScreencast', {format:'png', bloodScrollbars:true});
+  const {loader, bars} = await first;
+  assert.ok(loader);
+  assert.equal(bars.length, 1);
+  assert.equal(bars[0].node, 0);
+  assert.deepEqual(bars[0].metrics,[0,0,640,400,622,3000,622,400,0,0,18,0]);
+  const drag = (loader,offset) => cdp.send('Blood.scrollTo', {loader,node:0,vertical:true,offset});
+  await drag('obsolete', 400);
+  assert.equal(await page.evaluate(() => scrollY), 0);
+  const scrolled = nextBars();
+  await drag(loader, 400);
+  assert.equal((await scrolled).bars[0].metrics[9], 400);
+  assert.equal(await page.evaluate(() => scrollY), 400);
+  await cdp.send('Page.stopScreencast');
+  await drag(loader, 0);
   await page.evaluate(() => document.body.style.width = '637px');
   assert.deepEqual(await size(), [640,400,622,382]);
   await page.evaluate(() => document.documentElement.style.scrollbarWidth = 'thin');
