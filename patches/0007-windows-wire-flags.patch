@@ -1,0 +1,86 @@
+diff --git a/pkg/app/cdp_cycle.blood b/pkg/app/cdp_cycle.blood
+index 3742496..c1fa3fe 100644
+--- a/pkg/app/cdp_cycle.blood
++++ b/pkg/app/cdp_cycle.blood
+@@ -64,7 +64,7 @@ priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec
+     let begun = std.bytes.Bytes.from_vec(begun_command(rest))
+     // One read takes what a client sends at once. Only a long command is worth asking again.
+     loop {
+-        let got = wire_recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
++        let got = wire_recv(0, mut line.buf.slice_mut(0, 16384), WIRE_DONTWAIT) catch {
+             std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+         }
+         if got <= 0 { wire.push([]); return }
+diff --git a/pkg/app/cdp_front.blood b/pkg/app/cdp_front.blood
+index dd7dcdb..16d0ba3 100644
+--- a/pkg/app/cdp_front.blood
++++ b/pkg/app/cdp_front.blood
+@@ -285,7 +285,7 @@ priv fn queue_message(mut p: Peer, text: [u8]) {
+ 
+ /// `write` on descriptors of any kind. -1 when it would block, -2 when it's broken.
+ priv fn put(fd: i32, bytes: [u8], pipe: bool) -> i64 needs { Sys } {
+-    try { if pipe { Sys.write(fd, bytes)? } else { wire_send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } } catch {
++    try { if pipe { Sys.write(fd, bytes)? } else { wire_send(fd, bytes, WIRE_NOSIGNAL | WIRE_DONTWAIT)? } } catch {
+         std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+     }
+ }
+@@ -502,7 +502,7 @@ priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.
+         for _k in 0..16 {
+             let fd = f.peers[i].fd
+             let pipe = f.peers[i].pipe
+-            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { wire_recv(fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } } catch {
++            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { wire_recv(fd, mut f.scratch.slice_mut(0, 262_144), WIRE_DONTWAIT)? } } catch {
+                 std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+             }
+             if n < 0 { break }
+@@ -666,7 +666,7 @@ priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.H
+     if !(ev.readable || ev.hangup || ev.error) { return }
+     let gone = false
+     for _k in 0..16 {
+-        let n: i64 = try { wire_recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } catch {
++        let n: i64 = try { wire_recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), WIRE_DONTWAIT)? } catch {
+             std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+         }
+         if n < 0 { break }
+diff --git a/pkg/app/cdp_pool.blood b/pkg/app/cdp_pool.blood
+index e9349cd..569145e 100644
+--- a/pkg/app/cdp_pool.blood
++++ b/pkg/app/cdp_pool.blood
+@@ -70,7 +70,7 @@ priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
+ /// events racing close) is never forwarded to the next owner.
+ priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
+     if f.spares[i].ready || std.perf.now_ns() >= f.spares[i].until { return false }
+-    let n = wire_recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
++    let n = wire_recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), WIRE_DONTWAIT) catch {
+         std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+     }
+     let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
+diff --git a/pkg/app/cdp_wire.blood b/pkg/app/cdp_wire.blood
+index 251ade2..8234411 100644
+--- a/pkg/app/cdp_wire.blood
++++ b/pkg/app/cdp_wire.blood
+@@ -1,5 +1,11 @@
+ namespace app
+ 
++// Flags passed to the Windows socket adapter in packaging/windows/cdp_socket.c.
++// Its BB_DONTWAIT bit is private to the port, so do not reuse upstream's
++// MSG_DONTWAIT/MSG_NOSIGNAL values, which may differ by target and version.
++const WIRE_NOSIGNAL: i32 = if std.os.target() is .Windows { 0 } else { MSG_NOSIGNAL }
++const WIRE_DONTWAIT: i32 = if std.os.target() is .Windows { 0x40 } else { MSG_DONTWAIT }
++
+ // Keep Blood's descriptors for Poll and ownership. Only the Windows adapter
+ // needs the underlying Winsock handle, and only while the descriptor is live.
+ priv fn windows_attach(fd: std.os.Fd) -> bool needs { Sys } {
+diff --git a/pkg/app/worker.blood b/pkg/app/worker.blood
+index 0f42183..b3702bf 100644
+--- a/pkg/app/worker.blood
++++ b/pkg/app/worker.blood
+@@ -116,7 +116,7 @@ priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
+ priv fn write_full(bytes: [u8]) -> bool needs { Sys } {
+     let at: u64 = 0
+     while at < bytes.len() {
+-        let n: i64 = try { wire_send(0, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
++        let n: i64 = try { wire_send(0, bytes[at..], WIRE_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+         if n == -2 { continue }
+         if n <= 0 { return false }
+         at += n.to_u64()
