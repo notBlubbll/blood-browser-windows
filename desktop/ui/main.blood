@@ -73,6 +73,7 @@ struct State {
     frame: u64 = 0
     caption_flags: u64 = 0
     image: ui.ImageId = ui.ImageId.none()
+    bands: Vec<u64> = []
     bitmap: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     background: u32 = 0xffffff
     queue: Vec<Action> = []
@@ -349,6 +350,12 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                     let viewport = v.style(ui.Style { clip_children: true, bg: .Some(rgb(s.background)) })
                     v.stack("page", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: viewport }) { mut v =>
                         v.image("pixels", s.bitmap, s.image)
+                        // Keep the page a single hit target. The submitted
+                        // image quads get their device-row bounds in snap_images.
+                        for i in 1u64..s.bands.len() {
+                            let slot = ui.ExternalSlot { raw: (s.bands[i] & 63).to_u32() }
+                            v.image("band$i", s.bitmap, ui.ImageId.external(slot))
+                        }
                     }
                     v.on_input(page_input)
                 }
@@ -516,18 +523,30 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     if w == 0 || h == 0 { s.image = ui.ImageId.none(); return true }
     if s.frame == frame { return true }
     if w > 4096 || h > 4096 { return false }
-    let n = w * h * 4
+    let upload = Controller.value(16)
+    let slot = ui.ExternalSlot { raw: (upload & 63).to_u32() }
+    let rows = (upload >> 19) & 8191
+    let count = Controller.value(17)
+    if rows == 0 || rows > h || count == 0 || count > 32 { return false }
+    let n = w * rows * 4
     // Grow in chunks instead of allocating a larger staging buffer every move.
     if pixels.len() < n { pixels = std.buf.filled<u8>(((n + 1048575) / 1048576) * 1048576, 0u8) }
     let data = std.buf.slice_u8_mut(mut pixels, 0, n)
     if Controller.read(5, 0, mut data) != n { return false }
     // Extend the page background into newly exposed space until the next frame.
-    s.background = (data[0].to_u32() << 16) | (data[1].to_u32() << 8) | data[2].to_u32()
+    s.background = Controller.value(19).to_u32()
     let scale = Controller.value(15).to_f32() / 96.0
     s.bitmap = ui.Size { w: w.to_f32() / scale, h: h.to_f32() / scale }
-    let slot = ui.ExternalSlot { raw: 1u32 }
-    if !window.upload_external(slot, data, w, h, ui.PixelOrder.Rgba8) { return false }
-    s.image = ui.ImageId.external(slot)
+    if !window.upload_external(slot, data, w, rows, ui.PixelOrder.Rgba8) { return false }
+    let release = Controller.value(18)
+    if release != 0 {
+        for i in 1u64..60u64 {
+            if (release >> i) & 1 != 0 { window.clear_external(ui.ExternalSlot { raw: i.to_u32() }) }
+        }
+    }
+    s.bands.clear()
+    for i in 0..count { s.bands.push(Controller.value(100 + i)) }
+    s.image = ui.ImageId.external(ui.ExternalSlot { raw: (s.bands[0] & 63).to_u32() })
     s.frame = frame
     true
 }
@@ -684,7 +703,7 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
             let target = if backing == 0 { vp } else {
                 ui.Size { w: (backing >> 32).to_f32(), h: (backing & 0xffffffff).to_f32() }
             }
-            snap_images(mut window.core.fb, target, flags >> 16, masks)
+            snap_images(mut window.core.fb, target, flags >> 16, masks, s.bands)
             if backing != 0 { pad_backing(mut window.core.fb, vp, target, s) }
             let _ = window.present(mut scene, kind, scene.wants_frame())
             let field = ui.key("root").child("nav").child("omnibox").child("url")
@@ -727,7 +746,7 @@ priv fn run() -> u8 needs { Controller, ui.WindowHost } {
                 // capture the outstanding white about:blank frame.
                 scene.invalidate()
                 let capture = scene.step_host_with(s, mut window, draw)
-                snap_images(mut window.core.fb, vp, flags >> 16, masks)
+                snap_images(mut window.core.fb, vp, flags >> 16, masks, s.bands)
                 let _ = window.present_offscreen(mut scene, capture, false)
                 if !window.screenshot("blood-ui-smoke.png") { return 4u8 }
                 return 0u8

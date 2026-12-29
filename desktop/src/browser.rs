@@ -88,6 +88,9 @@ pub struct Browser {
     pub dpi: u32,
     resize_in_flight: Option<(u64, [usize; 2], u32)>,
     pub pixels: Option<surface::Bitmap>,
+    pub damage: Option<[i64; 3]>,
+    last_shared: Option<u64>,
+    incremental: bool,
     pub clipboard: Option<String>,
     pub context_link: Option<String>,
     context_generation: u64,
@@ -124,6 +127,9 @@ impl Browser {
             dpi: 96,
             resize_in_flight: None,
             pixels: None,
+            damage: None,
+            last_shared: None,
+            incremental: env::var_os("BLOOD_DESKTOP_FULL_FRAMES").is_none(),
             clipboard: None,
             context_link: None,
             context_generation: 0,
@@ -296,6 +302,8 @@ impl Browser {
         self.editing = false;
         self.address = self.current();
         self.pixels = None;
+        self.damage = None;
+        self.last_shared = None;
         self.surface = None;
         self.direct = false;
         if self.tabs[i].sid.is_empty() {
@@ -315,7 +323,8 @@ impl Browser {
             .unwrap_or_default();
         self.command(
             "Page.startScreencast",
-            json!({"format":"png","maxFramesInFlight":1,"bloodSurface":key}),
+            json!({"format":"png","maxFramesInFlight":1,"bloodSurface":key,
+                   "bloodIncremental":self.incremental,"bloodSnapScroll":true}),
         );
     }
     pub fn warn(&mut self, msg: &str) {
@@ -522,6 +531,23 @@ impl Browser {
                         surface::png_frame(p)
                     };
                     if let Some(image) = image {
+                        // Never carry GPU content across a surface activation,
+                        // a PNG fallback, or a discontinuity in frame delivery.
+                        let number = raw.then(|| p["sessionId"].as_u64()).flatten();
+                        let next = self.last_shared.and_then(|id| id.checked_add(1));
+                        self.last_shared = number;
+                        self.damage = if self.incremental && raw && number == next {
+                            match (
+                                p["firstRow"].as_i64(),
+                                p["rowCount"].as_i64(),
+                                p["scrollRows"].as_i64(),
+                            ) {
+                                (Some(y), Some(n), Some(d)) => Some([y, n, d]),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         self.pixels = Some(image);
                         self.direct = raw;
                         self.frames += 1;

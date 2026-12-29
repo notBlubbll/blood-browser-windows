@@ -1,19 +1,23 @@
 //! In-process adapter for the Blood UI host. Only the window thread calls this
 //! ABI. No windowing, rendering or input polling happens on the Rust side.
 mod browser;
+mod compositor;
 mod engine;
 mod icons;
 mod surface;
 
 use browser::{destination, home, Browser};
 use serde_json::json;
-use std::cell::RefCell;
+use std::{cell::RefCell, fs::File, io::Write};
 
 struct Controller {
     browser: Browser,
     buttons: u8,
     dirty: bool,
     test: bool,
+    plan: compositor::Plan,
+    background: u32,
+    trace: Option<File>,
 }
 
 thread_local! {
@@ -40,6 +44,10 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
             test,
             buttons: 0,
             dirty: true,
+            plan: compositor::Plan::default(),
+            background: 0xffffff,
+            trace: std::env::var_os("BLOOD_DESKTOP_TRACE_FRAMES")
+                .and_then(|path| File::create_new(path).ok()),
         })
     });
     test as u64
@@ -62,6 +70,16 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
         let events = c.browser.drain();
         if c.browser.closed {
             return 2;
+        }
+        if let Some(bitmap) = &c.browser.pixels {
+            // A capped raster is scaled as a single texture to avoid seams
+            // between independently filtered strips.
+            let damage = if dpi == u64::from(c.browser.dpi) {
+                c.browser.damage
+            } else {
+                None
+            };
+            c.plan.update(c.browser.frames, bitmap.size, damage);
         }
         (std::mem::take(&mut c.dirty) || events) as u64
     })
@@ -90,6 +108,15 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             13 => u64::from(b.tab().is_some_and(|t| t.can_forward)),
             14 => u64::from(b.tab().is_some_and(|t| t.loading)),
             15 => u64::from(b.dpi),
+            16 => c.plan.upload.pack(),
+            17 => c.plan.bands.len() as u64,
+            18 => c.plan.release,
+            19 => u64::from(c.background),
+            100..=131 => c
+                .plan
+                .bands
+                .get((key - 100) as usize)
+                .map_or(0, |b| b.pack()),
             _ => 0,
         }
     })
@@ -139,15 +166,29 @@ pub unsafe extern "C" fn shell_read(key: u64, index: usize, dst: *mut u8, cap: u
             3 => b.bookmarks.get(index).cloned().unwrap_or_default(),
             4 => b.history.get(index).cloned().unwrap_or_default(),
             5 => {
+                let upload = c.plan.upload;
+                let damage = b.damage;
                 return b
-                    .read_frame(|_, bytes| {
-                        if bytes.len() > cap {
+                    .read_frame(|[w, h], frame| {
+                        let start = upload.y * w * 4;
+                        let len = upload.rows * w * 4;
+                        if len > cap || start + len > frame.len() || frame.len() < 4 {
                             return 0;
                         }
+                        c.background = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
                         unsafe {
-                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                            std::ptr::copy_nonoverlapping(frame.as_ptr().add(start), dst, len);
                         }
-                        bytes.len()
+                        if let Some(trace) = &mut c.trace {
+                            let [_, changed, shift] = damage.unwrap_or([0, h as i64, 0]);
+                            let _ = writeln!(
+                                trace,
+                                "{w},{h},{changed},{shift},{},{}",
+                                upload.rows,
+                                c.plan.bands.len()
+                            );
+                        }
+                        len
                     })
                     .unwrap_or(0);
             }

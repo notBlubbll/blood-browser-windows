@@ -2,15 +2,16 @@ namespace blood_desktop
 
 // D3D12 rounds each swap-chain axis independently. Snap only the submitted
 // image quads, keeping the logical layout and input hit regions unchanged.
-fn snap_images(mut fb: ui.engine.FrameBuffers, vp: ui.Size, dpi: u64, masks: [u64; 28]) {
+fn snap_images(mut fb: ui.engine.FrameBuffers, vp: ui.Size, dpi: u64, masks: [u64; 28], bands: Vec<u64>) {
     if vp.w <= 0.0 || vp.h <= 0.0 || dpi == 0 { return }
     let scale = dpi.to_f32() / 96.0
     let sx = (vp.w * scale + 0.5).floor() / vp.w
     let sy = (vp.h * scale + 0.5).floor() / vp.h
+    let band: u64 = 0
     for i in 0..fb.images.len() {
         let r = std.simd.f32x4.to_array(fb.images[i].rect)
         let slot = (fb.images[i].image & 0x7fffffffu32).to_u64()
-        let page = slot == 1
+        let page = slot == 1 || slot >= 28
         let w = (r[2] * scale + 0.5).floor()
         let h = (r[3] * scale + 0.5).floor()
         // Chromium rounds vector masks up and caption masks to nearest.
@@ -21,11 +22,25 @@ fn snap_images(mut fb: ui.engine.FrameBuffers, vp: ui.Size, dpi: u64, masks: [u6
         }
         let x = r[0] * sx + (if page { 0.0 } else { (r[2] * sx - w) * 0.5 })
         let y = r[1] * sy + (if page { 0.0 } else { (r[3] * sy - h) * 0.5 })
-        fb.images[i].rect = std.simd.f32x4.from_array([(x + 0.5).floor() / sx, (y + 0.5).floor() / sy, w / sx, h / sy])
+        let top = (y + 0.5).floor()
+        if page && bands.len() > 1 && band < bands.len() {
+            // compositor::Band::pack: slot, destination row, row count,
+            // source row, texture height. Round shared edges only once.
+            let b = bands[band]
+            band += 1
+            let dst = ((b >> 6) & 8191).to_f32()
+            let rows = ((b >> 19) & 8191).to_f32()
+            let src = ((b >> 32) & 8191).to_f32()
+            let tex = (b >> 45).to_f32()
+            top += dst
+            h = rows
+            fb.images[i].uv = std.simd.f32x4.from_array([0.0, src / tex, 1.0, (src + rows) / tex])
+        }
+        fb.images[i].rect = std.simd.f32x4.from_array([(x + 0.5).floor() / sx, top / sy, w / sx, h / sy])
     }
 }
 
-// Slot 1 is the live page. Load the Chromium masks only on a DPI change.
+// Slots 1 and 28..59 hold the live page. Load masks only on a DPI change.
 priv fn symbol_slot(name: str) -> u32 {
     match name {
         "back" => 2u32

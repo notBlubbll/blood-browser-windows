@@ -12,7 +12,7 @@ Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https:/
 
 [Blood UI](desktop/ui/main.blood) draws the Windows frame using [Chromium 159 measurements](docs/chromium-frame.md), [Chromium icons](desktop/chromium/icons/sources.json) and the [Spicy Red](https://github.com/Attacktive/Spicy-Red-Theme) palette. Tabs share the title bar with the window controls. Right-click a page, link, tab or the address bar for actions. Middle-click a link to open a background tab or a tab to close it.
 
-Blood Browser renders pages, including the new tab page. A Rust controller manages the running engine and transfers frames through shared memory. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, shortcuts and differences from Chromium.
+Blood Browser renders pages, including the new tab page. On simple pages it repaints only newly exposed rows during vertical scrolling. A Rust controller manages the running engine and transfers changed rows through shared memory. Blood UI composites the page with Direct3D 12. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, shortcuts and differences from Chromium.
 
 ## Run the CDP server separately
 
@@ -82,7 +82,7 @@ Edit `work/source/`. Existing patches are already staged there. To turn new chan
 
 ```powershell
 git -C work/source diff --check
-git -C work/source diff --binary --output=../../patches/0004-example.patch
+git -C work/source diff --binary --output=../../patches/0005-example.patch
 ```
 
 Inspect the patch and back up your edits. Restore only the edits you have exported to the staged baseline and move any new files out of the worktree. Re-run preparation, review `git -C work/source diff --cached`, then commit the patch in the parent repository. Do not commit generated source, dependencies or binaries here.
