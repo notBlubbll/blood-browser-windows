@@ -89,6 +89,9 @@ pub struct Browser {
     resize_in_flight: Option<(u64, [usize; 2], u32)>,
     pub pixels: Option<surface::Bitmap>,
     pub damage: Option<[i64; 3]>,
+    // Only the Blood UI host requests desktop gutters and scroll events.
+    pub bar_metrics: Option<(u32, u32, bool)>,
+    pub scrollbars: Option<Value>,
     last_shared: Option<u64>,
     incremental: bool,
     pub clipboard: Option<String>,
@@ -128,6 +131,8 @@ impl Browser {
             resize_in_flight: None,
             pixels: None,
             damage: None,
+            bar_metrics: None,
+            scrollbars: None,
             last_shared: None,
             incremental: env::var_os("BLOOD_DESKTOP_FULL_FRAMES").is_none(),
             clipboard: None,
@@ -282,10 +287,14 @@ impl Browser {
     }
     fn apply_size(&mut self) {
         let [width, height] = self.size;
-        let id = self.command(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width":width,"height":height,"deviceScaleFactor":self.dpi as f64 / 96.0,"mobile":false}),
-        );
+        let mut metrics = json!({"width":width,"height":height,
+            "deviceScaleFactor":self.dpi as f64 / 96.0,"mobile":false});
+        if let Some((normal, thin, overlay)) = self.bar_metrics {
+            metrics["bloodScrollbarWidth"] = json!(normal);
+            metrics["bloodScrollbarThin"] = json!(thin);
+            metrics["bloodOverlay"] = json!(overlay);
+        }
+        let id = self.command("Emulation.setDeviceMetricsOverride", metrics);
         self.resize_in_flight = (id != 0).then_some((id, self.size, self.dpi));
     }
     pub fn activate(&mut self, i: usize) {
@@ -304,6 +313,7 @@ impl Browser {
         self.pixels = None;
         self.damage = None;
         self.last_shared = None;
+        self.scrollbars = Some(Value::Null);
         self.surface = None;
         self.direct = false;
         if self.tabs[i].sid.is_empty() {
@@ -324,7 +334,8 @@ impl Browser {
         self.command(
             "Page.startScreencast",
             json!({"format":"png","maxFramesInFlight":1,"bloodSurface":key,
-                   "bloodIncremental":self.incremental,"bloodSnapScroll":true}),
+                   "bloodIncremental":self.incremental,"bloodSnapScroll":true,
+                   "bloodScrollbars":self.bar_metrics.is_some()}),
         );
     }
     pub fn warn(&mut self, msg: &str) {
@@ -357,7 +368,7 @@ impl Browser {
             self.address = url.into();
         }
     }
-    fn event(&mut self, v: Value) {
+    fn event(&mut self, mut v: Value) {
         let p = &v["params"];
         let sid = v["sessionId"].as_str().unwrap_or("");
         let tab = self
@@ -515,6 +526,9 @@ impl Browser {
                         self.active -= 1;
                     }
                 }
+            }
+            "Blood.scrollbars" if tab == Some(self.active) => {
+                self.scrollbars = Some(v["params"].take());
             }
             "Blood.frame" | "Page.screencastFrame" => {
                 if tab == Some(self.active) {

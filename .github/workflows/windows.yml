@@ -42,10 +42,10 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Cross-compile the Windows CLI
         env:
-          BLOOD_THREADS: 4
-          BLOOD_JOBS: 4
+          BLOOD_THREADS: 3
+          BLOOD_JOBS: 3
           BLOOD_QUERY_PROFILE: 1
-          JOBS: 4
+          JOBS: 3
         run: |
           set -o pipefail
           bash scripts/build-windows.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
@@ -99,6 +99,7 @@ jobs:
           if (!$result.base64.StartsWith('iVBORw0KGgo')) { throw 'Expected a Base64 PNG' }
           node tests/windows-cdp.mjs $browser
           node tests/windows-lifecycle.mjs $browser
+          node tests/scrollbar-metrics.mjs $browser
 
   desktop:
     needs: test

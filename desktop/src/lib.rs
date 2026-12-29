@@ -4,6 +4,7 @@ mod browser;
 mod compositor;
 mod engine;
 mod icons;
+mod scrollbars;
 mod surface;
 
 use browser::{destination, home, Browser};
@@ -16,6 +17,7 @@ struct Controller {
     dirty: bool,
     test: bool,
     plan: compositor::Plan,
+    bars: scrollbars::Scrollbars,
     background: u32,
     trace: Option<File>,
 }
@@ -37,7 +39,9 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
     };
     // The host's thread-safe event queue wakes a blocked UI poll. The worker
     // is joined by shell_stop before the window handle can be released.
-    let browser = Browser::new(url, move || wake(host));
+    let mut browser = Browser::new(url, move || wake(host));
+    let metrics = scrollbars::metrics();
+    browser.bar_metrics = Some(metrics);
     HOST.with(|host| {
         *host.borrow_mut() = Some(Controller {
             browser,
@@ -45,6 +49,7 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
             buttons: 0,
             dirty: true,
             plan: compositor::Plan::default(),
+            bars: scrollbars::Scrollbars::new(metrics.2),
             background: 0xffffff,
             trace: std::env::var_os("BLOOD_DESKTOP_TRACE_FRAMES")
                 .and_then(|path| File::create_new(path).ok()),
@@ -81,7 +86,8 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
             };
             c.plan.update(c.browser.frames, bitmap.size, damage);
         }
-        (std::mem::take(&mut c.dirty) || events) as u64
+        let bars = c.bars.poll(&mut c.browser);
+        (std::mem::take(&mut c.dirty) || events || bars) as u64
     })
 }
 
@@ -112,6 +118,12 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             17 => c.plan.bands.len() as u64,
             18 => c.plan.release,
             19 => u64::from(c.background),
+            20 => c.bars.marks.len() as u64,
+            200.. => c
+                .bars
+                .marks
+                .get(((key - 200) / 3) as usize)
+                .map_or(0, |m| m.word((key - 200) % 3)),
             100..=131 => c
                 .plan
                 .bands
@@ -260,6 +272,11 @@ pub unsafe extern "C" fn shell_action(
                 else if let Some(url) = destination(&url) { b.new_tab(&url); }
             },
             20..=23 => {
+                if op != 23 && c.buttons == 0 && c.bars.pointer(
+                    if arg == 2 || arg == 4 { 22 } else { op }, [x, y], mods & 8 != 0
+                ) {
+                    return;
+                }
                 let (button, bit) = match op {
                     22 | 23 => ("none", 0),
                     _ if arg == 2 => ("right", 2),
@@ -291,6 +308,7 @@ pub unsafe extern "C" fn shell_action(
                     "text":if op==25 && arg==13 {"\r"}else{""}}));
             }
             27=>b.copy(),
+            31 | 32 => { c.bars.pointer(op, [x, y], false); }
             90 if c.test=>b.evaluate_check("document.body.style.background==='blue' && document.querySelector('input').value==='Blood' && scrollY>0"),
             _=>{}
         }

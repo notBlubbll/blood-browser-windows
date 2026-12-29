@@ -14,6 +14,8 @@ Get the `blood-desktop-windows-x64` artifact from the [Windows workflow](https:/
 
 Blood Browser renders pages, including the new tab page. On simple pages it repaints only newly exposed rows during vertical scrolling. A Rust controller manages the running engine and transfers changed rows through shared memory. Blood UI composites the page with Direct3D 12. The ZIP also includes `blood-egui.exe`, the earlier OpenGL shell. See the [desktop guide](docs/desktop.md) for builds, shortcuts and differences from Chromium.
 
+The Blood UI window uses [Windows Fluent page scrollbars](docs/chromium-frame.md#windows-page-scrollbars). Classic bars stay visible while needed. Set `BLOOD_DESKTOP_SCROLLBARS=overlay` to auto-hide or `device` to follow the Windows setting at launch.
+
 ## Run the CDP server separately
 
 Place the executable from the build in `out/`. Start the server in one terminal:

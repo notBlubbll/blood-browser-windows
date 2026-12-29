@@ -14,6 +14,12 @@ Right-click a tab to duplicate or close it, the address field to copy, paste or 
 
 Double-click the address text to select the entire URL. A single click places the caret, and dragging selects a range.
 
+The Blood UI window uses [Chromium's Windows Fluent scrollbar measurements](chromium-frame.md#windows-page-scrollbars). Drag a thumb, click the track to move one page, Shift+click to jump, or hold an arrow or the track to repeat. The page can handle keys first. Arrow keys, Page Up/Down, Home/End and Space/Shift+Space scroll ordinary page content.
+
+The default `classic` mode keeps bars visible while needed and reserves space in the page viewport. Set `BLOOD_DESKTOP_SCROLLBARS=overlay` before launch for a thumb that fades out after scrolling, or `device` to read Windows' **Always show scrollbars** setting at startup. A fully faded bar lets clicks through. These options apply to the Blood UI shell. The egui fallback and ordinary headless sessions retain their previous layout.
+
+Blood reports scroll positions and styles separately from frame damage. The desktop requests `bloodScrollbars` with `Page.startScreencast` and `bloodScrollbarWidth`, `bloodScrollbarThin` and `bloodOverlay` with `Emulation.setDeviceMetricsOverride`. `Blood.scrollbars` reports up to 64 visible scroll areas from the top document. `Blood.scrollTo` checks the current loader and updates the actual scroll offset, including on solid backgrounds. CSS `scrollbar-width`, `scrollbar-color`, color scheme and basic `::-webkit-scrollbar` dimensions and hiding are supported. Nested bars draw over existing layout; they can overlap content or other layers. Complex clipping, transformed elements, left-side placement, iframe bars and custom pseudo-element artwork remain incomplete.
+
 Drag the empty space beside the tabs to move the window. Double-click it to maximize or restore. F11 toggles fullscreen. Drag any edge or corner to resize. Press Escape during a drag to restore the previous bounds. The minimum client area is 500 × 320 device-independent pixels.
 
 | Shortcut | Action |
@@ -65,6 +71,8 @@ With Python and `pywin32`, run `python tests/windows-ui.py` after packaging to t
 With NumPy and pywin32, `python tests/windows-presentation.py` samples the fixture's client area with `PrintWindow` while another thread posts drag messages. The test tracks a viewport-relative marker on a page of text, checks for black edges and reports window and page lag in physical pixels. Sampling affects timing, so the counts describe observed widths, not display FPS.
 
 `python tests/windows-damage.py` verifies partial uploads, compares text and backgrounds against full paints during bidirectional scrolling, and checks that fixed content disables scroll reuse. `python tests/windows-compositor.py` compares whole page captures with and without compositing optimizations across scrolling and a scripted color change on a fixed overlay.
+
+`node tests/scrollbar-metrics.mjs` exercises the engine's viewport and keyboard behavior. `python tests/windows-scrollbars.py` drives the native window and checks track and thumb colors, input, CSS hiding, overlay fade and click-through.
 
 The package embeds `desktop/chromium/masks.bin` and includes the Chromium and Material Symbols licenses in `Desktop-dependencies.txt`. To reproduce the masks, install `skia-python==144.1` and `numpy`, then run `python scripts/chromium-icons.py --check` from the repository root. Omit `--check` to regenerate. The script uses the checked-in source assets and needs no network. At a custom display scale the window uses the nearest available mask.
 

@@ -242,6 +242,11 @@ static LRESULT CALLBACK buttons(HWND w, UINT msg, WPARAM wp, LPARAM lp,
         break; // Let Windows handle Snap Layouts over HTMAXBUTTON.
     }
     case WM_NCMOUSELEAVE: hover = 0; break;
+    case WM_MOUSELEAVE:
+        // The pinned host consumes this notification without forwarding it.
+        if (GetCapture() != w && count < CAPACITY)
+            events[(head + count++) % CAPACITY] = 6;
+        break;
     case WM_NCLBUTTONDOWN:
         address.pending = FALSE;
         if (wp >= HTLEFT && wp <= HTBOTTOMRIGHT && !IsZoomed(w) &&
