@@ -1,7 +1,8 @@
 param(
     [string]$EngineDir = "$PSScriptRoot\..\out",
     [switch]$Smoke,
-    [string]$BloodHome = "$HOME\.blood"
+    [string]$BloodHome = "$HOME\.blood",
+    [string]$OutputDir = "$PSScriptRoot\..\out"
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -9,7 +10,10 @@ $source = (Resolve-Path $EngineDir).Path
 $engine = 'blood-browser-windows-x64.exe'
 $digest = ((Get-Content "$source\SHA256SUMS-windows-x64" -First 1) -split '\s+')[0]
 if ((Get-FileHash "$source\$engine").Hash -ne $digest) { throw 'Engine checksum mismatch' }
-$target = Join-Path $root 'out\Blood Desktop'
+# Relative -OutputDir paths are resolved against the repository root so side-by-side builds stay inside it.
+$output = if ([IO.Path]::IsPathRooted($OutputDir)) { [IO.Path]::GetFullPath($OutputDir) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDir)) }
+$target = Join-Path $output 'Blood Desktop'
+New-Item $output -ItemType Directory -Force | Out-Null
 New-Item $target -ItemType Directory -Force | Out-Null
 foreach ($file in @($engine, 'revision.txt', 'SHA256SUMS-windows-x64', 'LICENSE', 'THIRD-PARTY.md', 'UNICODE-LICENSE.txt')) {
     Copy-Item -LiteralPath "$source\$file" -Destination $target -Force
@@ -73,20 +77,20 @@ Copy-Item "$root\docs\chromium-frame.md" $target -Force
 Copy-Item "$root\docs\chromium-loading.md" $target -Force
 Copy-Item "$root\docs\chromium-tab-drag.md" $target -Force
 if ($Smoke) {
-    $result = "$root\out\desktop-smoke.txt"
+    $result = Join-Path $output 'desktop-smoke.txt'
     if (Test-Path $result) { Remove-Item -LiteralPath $result }
-    $png = "$root\out\blood-ui-smoke.png"
+    $png = Join-Path $output 'blood-ui-smoke.png'
     if (Test-Path $png) { Remove-Item -LiteralPath $png }
-    $ui = Start-Process -FilePath "$target\blood-desktop.exe" -WorkingDirectory "$root\out" -ArgumentList '--smoke' -PassThru -Wait
+    $ui = Start-Process -FilePath "$target\blood-desktop.exe" -WorkingDirectory $output -ArgumentList '--smoke' -PassThru -Wait
     if ($ui.ExitCode -ne 0 -or !(Test-Path $png)) { throw "Blood UI test failed (exit $($ui.ExitCode))" }
     Write-Output 'PASS: Blood UI native window and page interaction'
-    $proc = Start-Process -FilePath "$target\blood-egui.exe" -WorkingDirectory "$root\out" -ArgumentList '--smoke' -PassThru -Wait
+    $proc = Start-Process -FilePath "$target\blood-egui.exe" -WorkingDirectory $output -ArgumentList '--smoke' -PassThru -Wait
     if ($proc.ExitCode -ne 0 -or !(Test-Path $result)) { throw 'Desktop test stopped without a report' }
     $report = Get-Content $result -Raw
     Write-Output $report
     if (!$report.StartsWith('PASS shared RGBA:')) { throw 'Shared frame test failed' }
 }
-$zip = "$root\out\blood-desktop-windows-x64.zip"
+$zip = Join-Path $output 'blood-desktop-windows-x64.zip'
 $items = @($engine, 'blood-desktop.exe', 'revision.txt', 'SHA256SUMS-windows-x64', 'LICENSE', 'THIRD-PARTY.md', 'UNICODE-LICENSE.txt', 'Desktop-dependencies.txt', 'desktop.md')
 $items += @('chromium-frame.md', 'chromium-loading.md', 'chromium-tab-drag.md', 'blood-egui.exe', 'blood_controller.dll', 'Blood-LICENSE', 'Blood-THIRD-PARTY-NOTICES.md', 'Blood-UNICODE-LICENSE.txt')
 $items += 'DevTools'

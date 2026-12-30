@@ -109,6 +109,25 @@ The first patch adds `BLOOD_WINDOWS_FONT_DIR`. Point it at a directory of local 
 
 ## Build and test
 
+### Build locally on Windows
+
+Tool prerequisites: Git 2.31+, Python 3, Visual Studio Build Tools with the x64 C++ toolset, Clang/LLD, MinGW-w64 GCC and `windres`, Blood matching `workspace.blood` at `$HOME\.blood\bin\blood.exe`, and Rust/Cargo for the desktop shell.
+
+Use the reviewed upstream commit `ffd5efa8f0cfba6b58e37a28cc61d596fa66c7dd`:
+
+```powershell
+python scripts/prepare.py --ref ffd5efa8f0cfba6b58e37a28cc61d596fa66c7dd
+.\scripts\build-windows-local.ps1 -Jobs 2
+.\scripts\build-desktop.ps1 -EngineDir out\local-engine -OutputDir out\local-release
+```
+
+To reuse emitted IR, name the build directory explicitly on both runs. `-SkipEmit` requires `-BuildDir`:
+
+```powershell
+.\scripts\build-windows-local.ps1 -BuildDir out\local-engine-build-ffd5efa -Jobs 2
+.\scripts\build-windows-local.ps1 -BuildDir out\local-engine-build-ffd5efa -SkipEmit -Jobs 2
+```
+
 The [build entrypoint](scripts/build-windows.sh) targets Windows x64 from Linux. Follow its prerequisites and the [upstream Windows guide](https://github.com/context-dot-dev/blood-browser/blob/main/docs/WINDOWS.md). Use the Blood toolchain version from the prepared `workspace.blood`.
 
 ```bash
