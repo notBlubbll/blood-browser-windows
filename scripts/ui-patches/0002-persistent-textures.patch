@@ -1,0 +1,271 @@
+diff --git a/win/d3d12_win.c b/win/d3d12_win.c
+index 4b5de45..91f4724 100644
+--- a/win/d3d12_win.c
++++ b/win/d3d12_win.c
+@@ -43,12 +43,15 @@
+ // Asynchronous texture uploads: a bounded command-list/allocator ring plus one fixed-size staging
+ // arena per active ring slot. A batch is flushed on op/byte pressure and immediately before each
+ // frame draw. Arenas are allocated lazily and never exceed UPLOAD_FLUSH_BYTES, so at most
+-// UPLOAD_ALLOC_COUNT * UPLOAD_FLUSH_BYTES of staging memory is retained. Uploads larger than one
+-// arena use the synchronous fallback instead of growing or retaining a huge arena.
++// UPLOAD_ALLOC_COUNT * UPLOAD_ARENA_BYTES = 32 MiB of staging memory is retained. Textures of
++// any size are uploaded asynchronously in bounded row chunks that fit one arena; large 1440p/4K
++// pages never fall back to a synchronous upload.
+ #define UPLOAD_ALLOC_COUNT    4u
+ #define UPLOAD_FLUSH_OPS      64u
+ #define UPLOAD_FLUSH_BYTES    (8uLL * 1024uLL * 1024uLL)
+ #define UPLOAD_ARENA_BYTES    UPLOAD_FLUSH_BYTES
++#define UPLOAD_STAGE_BUDGET   (UPLOAD_ALLOC_COUNT * UPLOAD_ARENA_BYTES)
++_Static_assert(UPLOAD_STAGE_BUDGET == 32uLL * 1024uLL * 1024uLL, "retained texture staging cap must be 32 MiB");
+ #define FENCE_WAIT_TIMEOUT_MS 5000u
+ #define MAX_QUADS          4096u
+ #define MAX_TRIS           4096u
+@@ -927,19 +930,22 @@ static bool configure_targets(UiGpu *g) {
+ //   after that slot's fence has completed (upload_fences[upload_ix]).
+ // - Each upload batch is bounded by UPLOAD_FLUSH_OPS and UPLOAD_FLUSH_BYTES. Each active ring
+ //   slot owns one fixed 8 MiB staging arena (allocated lazily, never grown), so all 26 icon
+-//   uploads fit one batch and staging memory is bounded by UPLOAD_ALLOC_COUNT * 8 MiB. Uploads
+-//   larger than one arena (or any upload when the dedicated objects are unavailable) flush
+-//   pending work, drain the queue, and use the synchronous 0.0.21 fallback instead of retaining
+-//   a huge arena per slot.
++//   uploads fit one batch and retained staging memory never exceeds UPLOAD_STAGE_BUDGET (32 MiB).
++//   Uploads larger than one arena, including 1440p/4K pages, are staged as multiple bounded row
++//   chunks: each chunk fits one arena and one batch, and the texture stays in COPY_DEST across
++//   the chunks until the final chunk records its transition back to PIXEL_SHADER_RESOURCE.
+ // - A failed Close never submits its batch. A failed Signal never stamps its unsignaled fence
+ //   value into a ring/atlas/texture fence; a healthy device is drained and only an actual device
+ //   removal skips waiting. If draining itself fails, release is suppressed (gpu_unsafe_release)
+-//   rather than freeing in-use resources.
++//   rather than freeing in-use resources. A chunked upload that fails after recording any chunk
++//   of an existing texture marks the device lost so that texture is never sampled in a partial
++//   COPY_DEST state, and a newly created texture is released only after a successful drain (or
++//   leaked when draining is unsafe).
+ // - A TexSlot records the fence of the upload batch that produced its contents (upload_fence)
+ //   and the fence of the last frame that sampled it (draw_fence). Replacing a texture or its
+ //   SRV descriptor waits for both fences, so no in-flight command list can sample released
+ //   memory or a rewritten descriptor. A same-size/same-format upload reuses the existing texture
+-//   and SRV descriptor in place; queue ordering makes the new copy follow any earlier draw.
++//   and SRV descriptor in place; queue ordering makes the new copies follow any earlier draw.
+ // - ui_gpu_render flushes pending uploads before recording the frame draw list. Clear/release
+ //   and shutdown obey the same fence rules; shutdown drains submitted work before freeing arenas.
+ // - If the dedicated upload objects cannot be created, upload_async stays false and the original
+@@ -1036,8 +1042,9 @@ static bool ensure_upload_open(UiGpu *g) {
+     return true;
+ }
+ 
+-// Allocates the fixed per-active-arena staging budget (8 MiB). Never grows beyond it: a larger
+-// upload is routed to the synchronous fallback instead of retaining a larger arena per ring slot.
++// Allocates the fixed per-active-arena staging budget (8 MiB). Never grows beyond it: larger
++// uploads are split into bounded row chunks that each fit inside one arena, so the retained
++// staging memory across all UPLOAD_ALLOC_COUNT arenas stays capped at 32 MiB.
+ static bool upload_stage_alloc(UiGpu *g, uint32_t ui) {
+     if (!g || ui >= UPLOAD_ALLOC_COUNT || !g->shared || !g->shared->device) return false;
+     if (g->upload_stage[ui] && g->upload_stage_cap[ui] >= UPLOAD_ARENA_BYTES) return true;
+@@ -1056,18 +1063,25 @@ static bool upload_stage_alloc(UiGpu *g, uint32_t ui) {
+     return true;
+ }
+ 
+-// Records one RGBA/BGRA8 copy into the current upload batch. `reuse_existing` means `tex` is
+-// already in PIXEL_SHADER_RESOURCE state and is being overwritten in place (same size/format).
+-static bool upload_record_copy(
++// Records `row_count` rows of an RGBA/BGRA8 upload into the current upload batch. Source rows
++// are read from `pixels + (dst_y + row) * src_row_bytes` and copied into texture rows
++// [dst_y, dst_y + row_count). The caller owns the whole texture's state transitions;
++// `enter_copy_dest` / `exit_copy_dest` record the matching barriers right around this chunk, so
++// a multi-chunk upload transitions once into COPY_DEST with its first chunk and once back to
++// PIXEL_SHADER_RESOURCE with its last chunk, even when chunks span several batches.
++static bool upload_record_rows(
+     UiGpu *g, ID3D12Resource *tex, DXGI_FORMAT fmt,
+     uint32_t w, uint32_t h, uint32_t src_row_bytes, const uint8_t *pixels,
+-    bool reuse_existing
++    uint32_t dst_y, uint32_t row_count,
++    bool enter_copy_dest, bool exit_copy_dest
+ ) {
+-    if (!g || !tex || !pixels || w == 0u || h == 0u || !g->upload_async) return false;
++    if (!g || !tex || !pixels || w == 0u || h == 0u || row_count == 0u) return false;
++    if (dst_y > h || row_count > h - dst_y) return false;
++    if (!g->upload_async) return false;
+     if (g->gpu_unsafe_release && !device_is_removed(g)) return false;
+     uint64_t tight = (uint64_t)w * 4uLL;
+     uint64_t aligned_pitch = align_up(tight, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+-    uint64_t stage_bytes = aligned_pitch * (uint64_t)h;
++    uint64_t stage_bytes = aligned_pitch * (uint64_t)row_count;
+     if (stage_bytes == 0uLL || stage_bytes > UPLOAD_ARENA_BYTES) return false;
+ 
+     uint64_t offset = 0uLL;
+@@ -1096,12 +1110,12 @@ static bool upload_record_copy(
+ 
+     uint32_t ui = g->upload_ix;
+     uint8_t *dst = g->upload_stage_ptr[ui] + offset;
+-    for (uint32_t y = 0u; y < h; y++) {
++    for (uint32_t y = 0u; y < row_count; y++) {
+         memcpy(dst + (size_t)y * (size_t)aligned_pitch,
+-               pixels + (size_t)y * (size_t)src_row_bytes, (size_t)tight);
++               pixels + (size_t)(dst_y + y) * (size_t)src_row_bytes, (size_t)tight);
+     }
+ 
+-    if (reuse_existing) {
++    if (enter_copy_dest) {
+         barrier_transition(g->upload_cmd, tex,
+             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+     }
+@@ -1118,25 +1132,66 @@ static bool upload_record_copy(
+             .Footprint = {
+                 .Format = fmt,
+                 .Width = w,
+-                .Height = h,
++                .Height = row_count,
+                 .Depth = 1u,
+                 .RowPitch = (UINT)aligned_pitch,
+             },
+         },
+     };
+-    ID3D12GraphicsCommandList_CopyTextureRegion(g->upload_cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
+-    barrier_transition(g->upload_cmd, tex,
+-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    ID3D12GraphicsCommandList_CopyTextureRegion(g->upload_cmd, &dst_loc, 0u, dst_y, 0u, &src_loc, NULL);
++    if (exit_copy_dest) {
++        barrier_transition(g->upload_cmd, tex,
++            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    }
+     g->upload_stage_used = offset + stage_bytes;
+     g->upload_batch_ops++;
+     g->upload_batch_bytes += stage_bytes;
+     return true;
+ }
+ 
+-// Synchronous fallback: the original 0.0.21 upload behaviour, retained for when the dedicated
+-// upload objects could not be created and for uploads larger than one 8 MiB async arena. It
+-// allocates one texture and one exact-size staging buffer, drains before and after the copy, and
+-// frees the staging buffer only after a successful drain (or a genuinely removed device).
++// Records a complete asynchronous RGBA/BGRA8 upload. A new texture is created in COPY_DEST; a
++// reused texture (`reuse_existing == true`) already has the same size/format and is in
++// PIXEL_SHADER_RESOURCE. The image is split into bounded row chunks that each fit one 8 MiB
++// arena and batch, so arbitrarily large pages (1440p/4K) never need the synchronous fallback.
++// `*out_recorded` is true when at least one chunk was recorded; a failure after that means the
++// texture may be in COPY_DEST or have in-flight copies and must be drained before release.
++static bool upload_texture_async(
++    UiGpu *g, ID3D12Resource *tex, DXGI_FORMAT fmt,
++    uint32_t w, uint32_t h, uint32_t src_row_bytes, const uint8_t *pixels,
++    bool reuse_existing, bool *out_recorded
++) {
++    if (out_recorded) *out_recorded = false;
++    if (!g || !tex || !pixels || w == 0u || h == 0u) return false;
++    uint64_t tight = (uint64_t)w * 4uLL;
++    if (tight == 0uLL) return false;
++    uint64_t aligned_pitch = align_up(tight, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
++    if (aligned_pitch == 0uLL || aligned_pitch > UPLOAD_FLUSH_BYTES) return false;
++    uint64_t chunk_rows = UPLOAD_FLUSH_BYTES / aligned_pitch;
++    if (chunk_rows == 0uLL) return false;
++    if (chunk_rows > (uint64_t)h) chunk_rows = (uint64_t)h;
++
++    uint32_t y = 0u;
++    while (y < h) {
++        uint32_t rows = h - y;
++        if ((uint64_t)rows > chunk_rows) rows = (uint32_t)chunk_rows;
++        bool first = (y == 0u);
++        bool last = ((uint64_t)rows >= (uint64_t)h - (uint64_t)y);
++        if (!upload_record_rows(
++                g, tex, fmt, w, h, src_row_bytes, pixels, y, rows,
++                reuse_existing && first, last)) {
++            if (out_recorded) *out_recorded = (y > 0u);
++            return false;
++        }
++        y += rows;
++    }
++    if (out_recorded) *out_recorded = true;
++    return true;
++}
++
++// Synchronous fallback: the original 0.0.21 upload behaviour, retained only for when the
++// dedicated upload objects could not be created. It allocates one texture and one exact-size
++// staging buffer, drains before and after the copy, and frees the staging buffer only after a
++// successful drain (or a genuinely removed device).
+ static bool upload_rgba_to_tex_sync(
+     UiGpu *g, const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t src_row_bytes,
+     DXGI_FORMAT tex_fmt, ID3D12Resource **out_tex
+@@ -1245,21 +1300,14 @@ static bool upload_new_texture_rgba(
+     if (!g || !g->shared || !g->shared->device || !pixels || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+         return false;
+     }
+-    uint64_t aligned_pitch = align_up((uint64_t)w * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+-    uint64_t stage_bytes = aligned_pitch * (uint64_t)h;
+     if (!g->upload_async) {
+         return upload_rgba_to_tex_sync(g, pixels, w, h, src_row_bytes, tex_fmt, out_tex);
+     }
+-    if (stage_bytes > UPLOAD_ARENA_BYTES) {
+-        // Too large for the bounded async arenas: flush pending work, drain, then use the
+-        // synchronous path and let the caller write the SRV only after it is safe.
+-        if (!upload_flush(g)) return false;
+-        if (device_is_removed(g) || !wait_gpu_idle(g)) return false;
+-        return upload_rgba_to_tex_sync(g, pixels, w, h, src_row_bytes, tex_fmt, out_tex);
+-    }
+     ID3D12Resource *tex = create_tex2d(g->shared->device, w, h, tex_fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+     if (!tex) return false;
+-    if (!upload_record_copy(g, tex, tex_fmt, w, h, src_row_bytes, pixels, false)) {
++    bool recorded = false;
++    if (!upload_texture_async(g, tex, tex_fmt, w, h, src_row_bytes, pixels, false, &recorded)) {
++        if (recorded) (void)drain_for_release(g);
+         release_unless_unsafe(g, tex);
+         return false;
+     }
+@@ -1289,6 +1337,9 @@ static bool upload_slot_rgba(
+     if (!g || !slot || !pixels || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return false;
+     if (!g->shared || !g->shared->device) return false;
+     if (g->gpu_unsafe_release && !device_is_removed(g)) return false;
++    // A failed chunked upload can leave the recorded texture state unusable; reject further
++    // uploads until the render path recovers the device.
++    if (g->device_lost) return false;
+ 
+     if (!g->upload_async) {
+         ID3D12Resource *sync_tex = NULL;
+@@ -1299,26 +1350,19 @@ static bool upload_slot_rgba(
+         return true;
+     }
+ 
+-    uint64_t aligned_pitch = align_up((uint64_t)w * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+-    uint64_t stage_bytes = aligned_pitch * (uint64_t)h;
+-    if (stage_bytes > UPLOAD_ARENA_BYTES) {
+-        // Oversize (> 8 MiB): never grow an arena above the fixed budget. Flush all pending
+-        // uploads, wait for this slot and drain the queue, then use the synchronous path. The old
+-        // SRV descriptor is rewritten only after that copy has completed.
+-        if (!upload_flush(g)) return false;
+-        if (slot->tex && !wait_slot_idle(g, slot)) return false;
+-        if (device_is_removed(g) || !wait_gpu_idle(g)) return false;
+-        ID3D12Resource *sync_tex = NULL;
+-        if (!upload_rgba_to_tex_sync(g, pixels, w, h, src_row_bytes, tex_fmt, &sync_tex)) return false;
+-        COM_RELEASE(slot->tex);
+-        *slot = (TexSlot){ .tex = sync_tex, .w = w, .h = h, .premul = false, .format = tex_fmt };
+-        write_tex_srv(g->shared->device, sync_tex, tex_fmt, srv_cpu(g, srv_slot));
+-        return true;
+-    }
+-
+     if (slot->tex && slot->w == w && slot->h == h && slot->format == tex_fmt) {
+-        // Same texture and descriptor: the new copy is queued after any previous draw of it.
+-        if (!upload_record_copy(g, slot->tex, tex_fmt, w, h, src_row_bytes, pixels, true)) return false;
++        // Same texture and SRV descriptor: keep both and overwrite in place through bounded
++        // asynchronous row chunks. The new copies are queued after any previous draw of it.
++        bool recorded = false;
++        if (!upload_texture_async(g, slot->tex, tex_fmt, w, h, src_row_bytes, pixels, true, &recorded)) {
++            if (recorded) {
++                // The texture may be left in COPY_DEST or have copies in flight; never let a
++                // frame sample it again without device recovery.
++                g->device_lost = true;
++                (void)drain_for_release(g);
++            }
++            return false;
++        }
+         slot->pending_batch = g->upload_batch_id;
+         slot->upload_fence = 0uLL;
+         slot->premul = false;
+@@ -1329,7 +1373,9 @@ static bool upload_slot_rgba(
+ 
+     ID3D12Resource *tex = create_tex2d(g->shared->device, w, h, tex_fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+     if (!tex) return false;
+-    if (!upload_record_copy(g, tex, tex_fmt, w, h, src_row_bytes, pixels, false)) {
++    bool recorded = false;
++    if (!upload_texture_async(g, tex, tex_fmt, w, h, src_row_bytes, pixels, false, &recorded)) {
++        if (recorded) (void)drain_for_release(g);
+         release_unless_unsafe(g, tex);
+         return false;
+     }
