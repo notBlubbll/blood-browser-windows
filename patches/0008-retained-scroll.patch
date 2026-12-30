@@ -123,7 +123,7 @@ index 3ad3054..2527534 100644
  
  priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
      match method {
-@@ -115,15 +134,166 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, R
+@@ -115,15 +134,173 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Replies } {
      now + gap
  }
  
@@ -201,6 +201,9 @@ index 3ad3054..2527534 100644
 +        c.casts[i].prefetch = false
 +        return false
 +    }
++    let was = p.host.o.scale
++    p.host.o.scale = scale
++    defer { p.host.o.scale = was }
 +    // The scroll may have moved again before this cast turn; let cast_one update it.
 +    let now_y = if c.casts[i].snap_scroll { (p.host.view.scroll.y * scale).round() } else { p.host.view.scroll.y * scale }
 +    if now_y != y { return false }
@@ -253,11 +256,15 @@ index 3ad3054..2527534 100644
 +        if !picked { c.casts[i].prefetch = false; return false }
 +    }
 +    if count == 0 { c.casts[i].prefetch = false; return false }
++    // Ordered dithering is relative to the surface origin. A cached strip is
++    // only usable at a future whole-shift scroll when its first row has the
++    // same phase as the viewport origin.
++    if dithers && (start - t) % 8 != 0 {
++        c.casts[i].prefetch = false
++        return false
++    }
 +    let rect = base.Rect { x: clip_x, y: start.to_f32() / scale, w: clip_w, h: count.to_f32() / scale }
-+    let was = p.host.o.scale
-+    p.host.o.scale = scale
 +    let shot = try screenshot(mut p, rect, false)
-+    p.host.o.scale = was
 +    let raster.Bitmap { w, h, px } = match move shot {
 +        .Ok(m) => move m
 +        .Err(_) => { c.casts[i].prefetch = false; return false }
@@ -577,7 +584,7 @@ diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
 index 1605b28..9b7114f 100644
 --- a/pkg/engine/web/page_render.blood
 +++ b/pkg/engine/web/page_render.blood
-@@ -124,12 +124,313 @@ pub fn Host.ensure_style(mut h: Host) {
+@@ -124,12 +124,322 @@ pub fn Host.ensure_style(mut h: Host) {
      if !h.cssom.anims.is_empty() { sample_motion(mut h) }
  }
  
@@ -595,6 +602,8 @@ index 1605b28..9b7114f 100644
 +    hsh = (hsh ^ styles.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ styles.epoch).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ styles.local_edits.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.local_edit.ix.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ styles.local_delta).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ styles.motion.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ styles.pool.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ styles.texts.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
@@ -614,7 +623,14 @@ index 1605b28..9b7114f 100644
 +    hsh = (hsh ^ tree.republished.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ tree.resumed_boxes.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ if tree.spliced { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.at.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ if h.view.styled { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ h.view.style_pass).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.work.layouts).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.work.styles).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.cssom.moves).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ h.cssom.motion_edition).wrapping_mul(0xBF58_476D_1CE4_E5B9)
++    hsh = (hsh ^ if h.cssom.motion_dirty { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ h.db.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ h.o.scale.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 +    hsh = (hsh ^ h.view.scroll.x.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
