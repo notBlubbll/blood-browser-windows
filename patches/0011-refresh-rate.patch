@@ -1,0 +1,211 @@
+diff --git a/pkg/app/cdp_commands.blood b/pkg/app/cdp_commands.blood
+index aa31ad8..2644b05 100644
+--- a/pkg/app/cdp_commands.blood
++++ b/pkg/app/cdp_commands.blood
+@@ -26,6 +26,7 @@ priv fn page_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method:
+                 .Some("{}")
+             }
+             "Blood.begin" | "Blood.evaluate" | "Blood.drain" | "Blood.end" => observation_command(mut c, mut p, session, method, v)?
++            "Blood.setRefreshRate" => .Some(cast_command(mut c, session, method, v)?)
+             _ => fail unknown(method)
+         }
+         "Runtime" => runtime_command(mut c, mut p, session, id, method, v)?
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index c3b9fd2..52ad5f5 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -420,6 +420,7 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
+             send_reply(mut tabs[k], page.host.tools)
+             k += 1
+         }
++        sync_cast_clock(mut tabs, mut page)
+         // Sessions also disappear on frame swaps, detaches and popup closure. Service-worker
+         // sessions can be asleep between events, but retain their intervals across that sleep.
+         if page.host.tools.recording_coverage {
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 04c436d..9795125 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -39,6 +39,8 @@ priv struct Cast {
+     height: f64 = 0.0
+     /// Take every so many pictures.
+     every: u64 = 1
++    /// Requested refresh rate in millihertz (23000..500000); 0 keeps the legacy cadence.
++    refresh_milli_hz: u64 = 0
+     /// Pictures the client hasn't acknowledged, and how many it takes before.
+     waiting: u64 = 0
+     most: u64 = 2
+@@ -52,18 +54,59 @@ priv struct Cast {
+ 
+ /// Pictures are at least this far apart. Slower than a screen, and enough for any video.
+ priv const CAST_GAP: u64 = 33_000_000
++/// Spacing between direct-surface pictures when no refresh rate is requested.
++priv const CAST_DIRECT_GAP: u64 = 16_000_000
+ /// Drawing on a canvas leaves no trace in the document, so look again this often.
+ priv const CAST_LOOK: u64 = 250_000_000
++/// Accepted `bloodRefreshMilliHz` range: 23 to 500 Hz, including fractional rates such as 59940.
++priv const CAST_MIN_MILLI_HZ: u64 = 23_000
++priv const CAST_MAX_MILLI_HZ: u64 = 500_000
+ /// Device rows painted by one idle prefetch turn, bounding input latency.
+ priv const PREFETCH_ROWS: u64 = 128
+ /// Quiet time after a scroll frame before its overscan is prefetched.
+ priv const PREFETCH_DELAY_NS: u64 = 32_000_000
+ 
++/// Nanoseconds between pictures for a refresh rate in millihertz, rounded to the nearest nanosecond.
++priv fn refresh_interval(milli_hz: u64) -> u64 {
++    (1_000_000_000_000 + milli_hz / 2) / milli_hz
++}
++
++/// Read the optional `bloodRefreshMilliHz` integer: 23000..500000 millihertz (23..500 Hz).
++/// Zero means it was omitted, which keeps the legacy cadence.
++priv fn cast_refresh_param(v: std.json.Value, required: bool) -> u64 fails { CdpError } {
++    if !j_has(v, "bloodRefreshMilliHz") {
++        if required { fail cdp_params("bloodRefreshMilliHz is required") }
++        return 0
++    }
++    let raw = j_at(v, "bloodRefreshMilliHz")
++    let rate = raw.as_u64() ?? fail cdp_params("bloodRefreshMilliHz must be an integer in 23000..500000")
++    if raw.as_f64() != .Some(rate.to_f64()) || rate < CAST_MIN_MILLI_HZ || rate > CAST_MAX_MILLI_HZ {
++        fail cdp_params("bloodRefreshMilliHz must be an integer in 23000..500000")
++    }
++    rate
++}
++
++/// Spacing between pictures of one cast. An explicit bloodRefreshMilliHz controls the
++/// cadence; when omitted, direct casts keep 16 ms and standard PNG/JPEG casts keep 33 ms.
++priv fn cast_interval(milli_hz: u64, direct: bool) -> u64 {
++    if milli_hz != 0 { return refresh_interval(milli_hz) }
++    if direct { CAST_DIRECT_GAP } else { CAST_GAP }
++}
++
++/// The slot of a frame taken at `now` on the grid anchored at `prev`, rounded down.
++/// Keeping the grid instead of restarting from `now` removes capture-time drift; a
++/// frame that overran skips missed slots instead of bursting them back to back.
++priv fn cast_slot(prev: u64, interval: u64, now: u64) -> u64 {
++    if prev == 0 || now <= prev { return now }
++    prev + ((now - prev) / interval) * interval
++}
++
+ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
+     match method {
+         "Page.startScreencast" => {
+             let format = j_str(v, "format")
+             if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
++            let refresh = cast_refresh_param(v, false)?
+             c.casts.retain { x => x.session != session }
+             if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
+             let surface = if std.os.target() is .Windows && format == "png" { j_str(v, "bloodSurface") } else { "" }
+@@ -74,10 +117,25 @@ priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -
+                 snap_scroll: j_bool(v, "bloodSnapScroll", false)
+                 session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+                 width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
+-                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
++                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), refresh_milli_hz: refresh, most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
+             })
+         }
+         "Page.stopScreencast" => c.casts.retain { x => x.session != session }
++        "Blood.setRefreshRate" => {
++            let rate = cast_refresh_param(v, true)?
++            let found = false
++            for i in 0..c.casts.len() {
++                if c.casts[i].session == session {
++                    if c.casts[i].refresh_milli_hz != rate {
++                        c.casts[i].refresh_milli_hz = rate
++                        // Start the new cadence from now without restarting the cast or resetting its surface.
++                        if c.casts[i].at != 0 { c.casts[i].at = std.perf.now_ns() }
++                    }
++                    found = true
++                }
++            }
++            if !found { fail cdp_fail("No active screencast for this session") }
++        }
+         _ => for x in mut c.casts { if x.session == session && x.waiting > 0 { x.waiting -= 1 } }
+     }
+     "{}"
+@@ -109,29 +167,77 @@ priv fn page_marks(mut p: web.Page) -> u64 {
+     std.bytes.load_u64_le(std.hash.blake3(h), 0)
+ }
+ 
++/// The shortest interval requested by any active cast of any window of this page,
++/// or 0 when no cast asked for a refresh rate.
++priv fn cast_refresh_gap(mut tabs: Vec<Cdp>) -> u64 {
++    let best: u64 = 0
++    for k in 0..tabs.len() {
++        for i in 0..tabs[k].casts.len() {
++            let x: view Cast = tabs[k].casts[i]
++            if x.refresh_milli_hz == 0 { continue }
++            let ns = refresh_interval(x.refresh_milli_hz)
++            if best == 0 || ns < best { best = ns }
++        }
++    }
++    best
++}
++
++/// Follow the fastest requested screencast refresh rate with the page's frame clock,
++/// which schedules requestAnimationFrame callbacks and observer frames. Without an
++/// explicit rate the configured clock stays in place. `--disable-frame-rate-limit`
++/// keeps its 1 ms clock, and when several casts ask for different rates the fastest
++/// one wins; a one-slot rAF clock cannot have one interval per cast.
++priv fn sync_cast_clock(mut tabs: Vec<Cdp>, mut p: web.Page) {
++    let fast = tabs.any({ t => t.config.fast_frames })
++    let gap = cast_refresh_gap(mut tabs)
++    let want = if fast { FAST_FRAME_NS } else if gap != 0 { gap } else { web.PageOptions {}.frame_ns }
++    if p.host.o.frame_ns != want { p.host.o.frame_ns = want }
++}
++
+ /// Take the pictures that are due. Returns when to look again, `std.u64.MAX` when nobody watches.
+ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, Replies } {
+     if c.casts.is_empty() { return std.u64.MAX }
+     let now = std.perf.now_ns()
+     if !c.frames[0].seen.commit { return now + CAST_GAP }
++    // Commands, events and network notes already queued come before another picture:
++    // a slow layout or paint must not starve input or protocol traffic.
++    if !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || !p.host.io.tap.notes.is_empty() {
++        return now
++    }
+     let marks = page_marks(mut p)
+-    let gap = CAST_GAP
++    let wake = std.u64.MAX
+     for i in 0..c.casts.len() {
+         let x: view Cast = c.casts[i]
+         let direct = x.surface.len() == 32
+-        let interval: u64 = if direct { 16_000_000 } else { CAST_GAP }
+-        gap = std.num.min(gap, interval)
++        let interval = cast_interval(x.refresh_milli_hz, direct)
++        // A direct cast has one picture in flight; other casts use maxFramesInFlight.
+         if x.waiting >= x.most || direct && x.waiting > 0 { continue }
+-        if now < x.at + interval {
+-            if direct { gap = std.num.min(gap, x.at + interval - now) }
++        let due = if x.at == 0 { now } else { x.at + interval }
++        if now < due {
++            wake = std.num.min(wake, due)
+             continue
+         }
+-        if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
++        let unchanged = x.sent > 0 && x.marks == marks
++        if unchanged && now < x.at + CAST_LOOK {
++            // Nothing in the document changed: sleep until the canvas recheck instead of polling.
++            wake = std.num.min(wake, x.at + CAST_LOOK)
++            continue
++        }
++        let prev_at = x.at
++        let adaptive = x.refresh_milli_hz != 0
+         cast_one(mut c, mut p, i, marks)
+-        // Count layout and paint towards the next desktop frame's budget.
+-        if direct { c.casts[i].at = now }
++        // Count layout and paint towards the next period while keeping the cadence grid.
++        // Standard PNG/JPEG casts without an explicit rate keep their legacy timing.
++        if direct || adaptive { c.casts[i].at = cast_slot(prev_at, interval, now) }
++        let waiting = c.casts[i].waiting
++        let blocked = waiting >= c.casts[i].most || direct && waiting > 0
++        if !blocked {
++            // Unchanged marks only need the next canvas recheck; a different page wakes on its own.
++            let next = if unchanged { c.casts[i].at + CAST_LOOK } else { c.casts[i].at + interval }
++            wake = std.num.min(wake, next)
++        }
+     }
+-    now + gap
++    wake
+ }
+ 
+ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32, top: u32, bottom: u32) {

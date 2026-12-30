@@ -1,5 +1,5 @@
 // Headless direct-surface scroll performance and shared-pixel correctness.
-// Usage: node tests/scroll-performance.mjs [--require-stationary] [executable]
+// Usage: node tests/scroll-performance.mjs [--require-stationary] [--refresh-rate] [executable]
 //
 // The surface probe uses Page.startScreencast bloodSurface, reconstructs each
 // frame from Blood.frame metadata plus the changed strip, and checks it against
@@ -7,6 +7,15 @@
 // --require-stationary asserts that the opaque top/bottom-bar fixture actually
 // delivered nonzero scrollTopRows/scrollBottomRows metadata and reused frames;
 // it is intentionally not required by default so the baseline stays compatible.
+// --refresh-rate runs only the focused screencast cadence check: it uses the
+// normal production engine launch (serve --cdp --port 0, without
+// --disable-frame-rate-limit) so any hidden upstream page-frame cadence limit
+// is detected rather than bypassed. It starts with Page.startScreencast
+// bloodRefreshMilliHz and changes cadence live with Blood.setRefreshRate
+// {bloodRefreshMilliHz}, timing Blood.frame arrivals on a timer-driven light
+// page and reporting PERF_REFRESH metrics. A 120000 mHz (120 Hz) request must
+// approach 8.33 ms and is never allowed to pass at the residual 16 ms (~60 Hz)
+// cap; 86-110 Hz is reported as 'cap-removed' and >=110 Hz as 'near-target'.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -19,7 +28,8 @@ import puppeteer from 'puppeteer-core';
 
 const cli = process.argv.slice(2);
 const requireStationary = cli.includes('--require-stationary');
-const positionalArgs = cli.filter(arg => arg !== '--require-stationary');
+const refreshRateMode = cli.includes('--refresh-rate');
+const positionalArgs = cli.filter(arg => arg !== '--require-stationary' && arg !== '--refresh-rate');
 for (const arg of positionalArgs) {
   if (arg.startsWith('--')) throw new Error(`Unknown option: ${arg}`);
 }
@@ -189,6 +199,29 @@ html,body{margin:0;padding:0;background:#fff;color:#111;font:16px Arial,sans-ser
 .row:nth-child(even){background:#eef2ff}
 </style>
 <body><div class="top-bar">Fixed opaque top bar</div><main>${rows.join('')}</main><div class="bottom-bar">Fixed opaque bottom bar</div></body>`;
+  }
+  if (mode === 'refresh-light') {
+    return `<!doctype html><meta charset="utf-8"><title>refresh cadence light</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#fff;color:#111;font:16px Arial,sans-serif}
+#tick{display:inline-block;margin:24px;padding:8px 12px;background:#1d4ed8;color:#fff;border-radius:6px}
+</style>
+<body><div id="tick">tick 0</div>
+<script>
+const el = document.getElementById('tick');
+let n = 0;
+window.__ticks = 0;
+const step = () => {
+  n++;
+  window.__ticks = n;
+  el.textContent = 'tick ' + n;
+};
+// Timers, not requestAnimationFrame: default rAF is tied to 60 Hz page frames
+// and cannot offer updates for a 120 Hz screencast. 4 ms offers up to 250 Hz.
+setInterval(step, 4);
+step();
+</script></body>`;
   }
   const plain = mode === 'plain';
   const visual = mode === 'visual';
@@ -746,6 +779,204 @@ async function verifyFreshReferences(page, origin, checkpoints) {
   }
 }
 
+const REFRESH_MEASURE_MS = 1200;
+// Cadence checks compare medians with generous tolerance instead of tight
+// speed thresholds. A request counts as achieved up to 1.4x its nominal
+// interval (120000 mHz -> up to 11.67 ms / ~85.7 Hz), which leaves room for
+// scheduler and CDP jitter while staying far away from the residual 16 ms
+// (~60 Hz) direct-surface cap.
+const REFRESH_PASS_RATIO = 1.4;
+const REFRESH_LOW_RATIO = 0.75;
+const REFRESH_RESIDUAL_CAP_MS = 16;
+// The signature of a retained 16 ms cap (or a ~60 Hz limit) is a median in
+// this band. Values above it are treated as an overloaded, inconclusive sample
+// rather than being silently accepted as high refresh.
+const REFRESH_CAP_BAND_MIN_MS = 14.5;
+const REFRESH_CAP_BAND_MAX_MS = 18.5;
+// A passing 120000 mHz sample in this range is high refresh with the cap
+// removed, but is not close enough to call it 120 Hz.
+const REFRESH_NEAR_TARGET_HZ = 110;
+const REFRESH_HIGH_ATTEMPTS = 2;
+
+function nominalIntervalFor(milliHz) {
+  return 1000 / (milliHz / 1000);
+}
+
+function standardCadenceStatus(sample) {
+  const p50 = sample.frameIntervalMs?.p50;
+  if (typeof p50 !== 'number' || !Number.isFinite(p50) || p50 <= 0) return 'invalid';
+  if (p50 < sample.nominalIntervalMs * REFRESH_LOW_RATIO) return 'too-fast';
+  if (p50 <= sample.nominalIntervalMs * REFRESH_PASS_RATIO) return 'achieved';
+  return 'slow';
+}
+
+function classifyHighRefresh(sample, referencesHealthy) {
+  const p50 = sample.frameIntervalMs?.p50;
+  if (typeof p50 !== 'number' || !Number.isFinite(p50) || p50 <= 0) return 'inconclusive-invalid';
+  if (p50 < sample.nominalIntervalMs * REFRESH_LOW_RATIO) return 'too-fast';
+  if (p50 <= sample.nominalIntervalMs * REFRESH_PASS_RATIO) return 'achieved';
+  if (p50 >= REFRESH_CAP_BAND_MIN_MS && p50 <= REFRESH_CAP_BAND_MAX_MS) {
+    return referencesHealthy ? 'residual-16ms-cap' : 'inconclusive-overloaded';
+  }
+  if (p50 > REFRESH_CAP_BAND_MAX_MS) return 'inconclusive-overloaded';
+  return 'inconclusive-jitter';
+}
+
+function annotateHighRefresh(sample, referencesHealthy) {
+  sample.classification = classifyHighRefresh(sample, referencesHealthy);
+  sample.capDetected = sample.classification === 'residual-16ms-cap';
+  sample.referencesHealthy = referencesHealthy;
+  sample.targetHz = sample.requestedHz;
+  sample.nearTargetHz = REFRESH_NEAR_TARGET_HZ;
+  sample.cadenceBand = sample.classification !== 'achieved'
+    ? sample.classification
+    : (sample.observedHz >= REFRESH_NEAR_TARGET_HZ ? 'near-target' : 'cap-removed');
+  sample.claimsTargetHz = sample.cadenceBand === 'near-target';
+  return sample;
+}
+
+async function setRefreshRate(cdp, milliHz) {
+  const reply = await cdp.send('Blood.setRefreshRate', {bloodRefreshMilliHz: milliHz});
+  assert.ok(reply !== null && typeof reply === 'object' && !Array.isArray(reply),
+    `Blood.setRefreshRate(${milliHz}) returned ${JSON.stringify(reply)}`);
+  return reply;
+}
+
+async function runRefreshRateCheck(page, origin) {
+  console.log(`REFRESH executable: ${exe}`);
+  const surface = new SharedSurface();
+  const cdp = await page.createCDPSession();
+  const frames = [];
+  const pendingAcks = new Set();
+  let fallbackFrames = 0;
+  let ackErrors = 0;
+  function ack(sessionId) {
+    const p = cdp.send('Page.screencastFrameAck', {sessionId})
+      .catch(() => { ackErrors++; })
+      .finally(() => pendingAcks.delete(p));
+    pendingAcks.add(p);
+  }
+  cdp.on('Blood.frame', ev => {
+    frames.push({t: performance.now(), sessionId: ev.sessionId});
+    ack(ev.sessionId);
+  });
+  cdp.on('Page.screencastFrame', ev => {
+    fallbackFrames++;
+    ack(ev.sessionId);
+  });
+
+  async function measure(label, milliHz, response) {
+    const nominalMs = nominalIntervalFor(milliHz);
+    // Discard two frames so a rate change has taken effect before sampling.
+    const warmBase = frames.length;
+    await waitFor(() => frames.length >= warmBase + 2, 12000, `${label} warm-up frames`);
+    const startIndex = frames.length;
+    const startedAt = performance.now();
+    while (performance.now() - startedAt < REFRESH_MEASURE_MS) await delay(10);
+    const samples = frames.slice(startIndex);
+    assert.ok(samples.length >= 3, `${label}: only ${samples.length} frames in ${REFRESH_MEASURE_MS} ms`);
+    const intervals = [];
+    for (let i = 1; i < samples.length; i++) intervals.push(samples[i].t - samples[i - 1].t);
+    const frameIntervals = stats(intervals);
+    const span = samples[samples.length - 1].t - samples[0].t;
+    const observedHz = span > 0 ? ((samples.length - 1) * 1000) / span : 0;
+    return {
+      phase: label,
+      requestedMilliHz: milliHz,
+      requestedHz: +(milliHz / 1000).toFixed(3),
+      nominalIntervalMs: +nominalMs.toFixed(3),
+      passRatio: REFRESH_PASS_RATIO,
+      passBoundaryMs: +(nominalMs * REFRESH_PASS_RATIO).toFixed(3),
+      observedHz: +observedHz.toFixed(2),
+      frames: samples.length,
+      intervals: intervals.length,
+      spanMs: +span.toFixed(2),
+      frameIntervalMs: frameIntervals && {
+        n: frameIntervals.n,
+        mean: +frameIntervals.mean.toFixed(2),
+        min: +frameIntervals.min.toFixed(2),
+        p50: +frameIntervals.p50.toFixed(2),
+        p95: +frameIntervals.p95.toFixed(2),
+        max: +frameIntervals.max.toFixed(2),
+      },
+      setRefreshRateReply: response ?? null,
+    };
+  }
+
+  try {
+    await surface.start();
+    await cdp.send('Page.startScreencast', {
+      format: 'png', maxFramesInFlight: 1, bloodSurface: surface.key,
+      bloodIncremental: true, bloodSnapScroll: true, bloodScrollbars: true,
+      bloodRefreshMilliHz: 30000,
+    });
+    await page.goto(`${origin}/?mode=refresh-light&nonce=${randomBytes(4).toString('hex')}`, {waitUntil: 'load', timeout: 60000});
+    const animateDeadline = performance.now() + 10000;
+    let ticks = 0;
+    while (performance.now() < animateDeadline) {
+      ticks = await page.evaluate(() => window.__ticks ?? 0);
+      if (ticks >= 4) break;
+      await delay(10);
+    }
+    assert.ok(ticks >= 4, `refresh fixture did not animate (ticks=${ticks})`);
+    await waitFor(() => frames.length > 0, 15000, 'refresh initial frame');
+
+    const phases = {};
+    // Page.startScreencast bloodRefreshMilliHz alone: 30 Hz (~33.33 ms).
+    phases.start30000 = await measure('start-30000', 30000);
+    phases.live59940 = await measure('live-59940', 59940, await setRefreshRate(cdp, 59940));
+    phases.live60000 = await measure('live-60000', 60000, await setRefreshRate(cdp, 60000));
+
+    const standardRefs = () => [phases.start30000, phases.live59940, phases.live60000]
+      .every(phase => standardCadenceStatus(phase) === 'achieved');
+    const reply120000 = await setRefreshRate(cdp, 120000);
+    const highAttempts = [];
+    for (let attempt = 1; attempt <= REFRESH_HIGH_ATTEMPTS; attempt++) {
+      const label = attempt === 1 ? 'live-120000' : `live-120000-retry${attempt - 1}`;
+      const sample = await measure(label, 120000, reply120000);
+      annotateHighRefresh(sample, standardRefs());
+      highAttempts.push(sample);
+      if (!sample.classification.startsWith('inconclusive')) break;
+    }
+    phases.restore30000 = await measure('restore-30000', 30000, await setRefreshRate(cdp, 30000));
+
+    const standardPhases = [phases.start30000, phases.live59940, phases.live60000, phases.restore30000];
+    for (const phase of standardPhases) phase.classification = standardCadenceStatus(phase);
+    const referencesHealthy = standardPhases.every(phase => phase.classification === 'achieved');
+    for (const attempt of highAttempts) annotateHighRefresh(attempt, referencesHealthy);
+    phases.live120000 = highAttempts[highAttempts.length - 1];
+
+    for (const phase of [phases.start30000, phases.live59940, phases.live60000, ...highAttempts, phases.restore30000]) {
+      console.log('PERF_REFRESH ' + JSON.stringify(phase));
+    }
+
+    for (const phase of [...standardPhases, ...highAttempts]) {
+      assert.ok(phase.intervals >= 10, `${phase.phase}: only ${phase.intervals} frame intervals measured`);
+    }
+    assert.equal(fallbackFrames, 0, 'refresh: unexpected PNG screencast fallback');
+    assert.equal(ackErrors, 0, 'refresh: frame ACK errors');
+
+    for (const phase of standardPhases) {
+      assert.equal(phase.classification, 'achieved',
+        `${phase.phase}: median ${phase.frameIntervalMs.p50} ms vs nominal ${phase.nominalIntervalMs} ms (pass boundary ${phase.passBoundaryMs} ms, classification=${phase.classification})`);
+    }
+
+    const high = phases.live120000;
+    const highP50 = high.frameIntervalMs.p50;
+    assert.notEqual(high.classification, 'residual-16ms-cap',
+      `FAIL: live bloodRefreshMilliHz=120000 measured median ${highP50} ms (${high.observedHz} Hz), matching the residual ${REFRESH_RESIDUAL_CAP_MS} ms cap (~${(1000 / REFRESH_RESIDUAL_CAP_MS).toFixed(1)} Hz) while all standard cadences were healthy; expected ~${high.nominalIntervalMs} ms (120 Hz), not a ~60 Hz pass`);
+    assert.equal(high.classification, 'achieved',
+      `${high.classification.startsWith('inconclusive') ? 'INCONCLUSIVE' : 'FAIL'}: live bloodRefreshMilliHz=120000 measured median ${highP50} ms (${high.observedHz} Hz), expected <= ${high.passBoundaryMs} ms (~${high.nominalIntervalMs} ms / 120 Hz); classification=${high.classification}${high.classification === 'inconclusive-overloaded' ? ' (machine could not sustain 120 Hz; not a pass)' : ''}`);
+
+    console.log(`PASS: refresh cadence start=30000 ${phases.start30000.frameIntervalMs.p50.toFixed(2)} ms, live=59940 ${phases.live59940.frameIntervalMs.p50.toFixed(2)} ms, live=60000 ${phases.live60000.frameIntervalMs.p50.toFixed(2)} ms, live=120000 ${highP50.toFixed(2)} ms (${high.observedHz} Hz observed, requested=${high.requestedHz} Hz, band=${high.cadenceBand}, claimsTargetHz=${high.claimsTargetHz}, attempts=${highAttempts.length}), restore=30000 ${phases.restore30000.frameIntervalMs.p50.toFixed(2)} ms`);
+  } finally {
+    try { await cdp.send('Page.stopScreencast'); } catch {}
+    await Promise.all([...pendingAcks]);
+    await surface.close();
+    try { await cdp.detach(); } catch {}
+  }
+}
+
 async function main() {
   selfTestReconstruction();
   const originServer = http.createServer((req, res) => {
@@ -759,12 +990,23 @@ async function main() {
   const origin = `http://127.0.0.1:${originServer.address().port}`;
   let launched, browser, perfPage, visualPage, refPage;
   try {
+    // Always the normal production launch: --refresh-rate must detect any
+    // hidden upstream page-frame cadence cap, not bypass it with a flag.
     launched = await launchEngine();
     browser = await puppeteer.connect({
       browserWSEndpoint: launched.ws,
       defaultViewport: {width: WIDTH, height: HEIGHT, deviceScaleFactor: 1},
       protocolTimeout: 120000,
     });
+    if (refreshRateMode) {
+      perfPage = await browser.newPage();
+      try {
+        await runRefreshRateCheck(perfPage, origin);
+      } finally {
+        await perfPage.close();
+      }
+      return;
+    }
     perfPage = await browser.newPage();
     await runPerformance(perfPage, origin);
     await perfPage.close();
