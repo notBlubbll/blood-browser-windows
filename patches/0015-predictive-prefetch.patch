@@ -1,0 +1,542 @@
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index fa1e0ba..ba89491 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -427,6 +427,8 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
+             k += 1
+         }
+         sync_cast_clock(mut tabs, mut page)
++        // A pending speculative strip can want the wake before CAST_LOOK.
++        look = std.num.min(look, cast_prefetch_wake(tabs, page, std.perf.now_ns()))
+         // Sessions also disappear on frame swaps, detaches and popup closure. Service-worker
+         // sessions can be asleep between events, but retain their intervals across that sleep.
+         if page.host.tools.recording_coverage {
+diff --git a/pkg/app/cdp_prefetch_tests.blood b/pkg/app/cdp_prefetch_tests.blood
+new file mode 100644
+index 0000000..2417240
+--- /dev/null
++++ b/pkg/app/cdp_prefetch_tests.blood
+@@ -0,0 +1,97 @@
++namespace app
++
++test "predictive prefetch budget and delay stay inside one frame" {
++    assert prefetch_spare(0, PREFETCH_FRAME_NS) == 12_000_000
++    assert prefetch_spare(4_000_000, PREFETCH_FRAME_NS) == 12_000_000
++    assert prefetch_spare(12_000_000, PREFETCH_FRAME_NS) == 4_000_000
++    assert prefetch_spare(16_000_000, PREFETCH_FRAME_NS) == 0
++    assert prefetch_spare(100_000_000, PREFETCH_FRAME_NS) == 0
++    assert prefetch_delay(0, PREFETCH_FRAME_NS) == 4_000_000
++    assert prefetch_delay(4_000_000, PREFETCH_FRAME_NS) == 4_000_000
++    assert prefetch_delay(12_000_000, PREFETCH_FRAME_NS) == 2_000_000
++    assert prefetch_delay(16_000_000, PREFETCH_FRAME_NS) == 4_000_000
++    assert prefetch_delay(0, PREFETCH_FRAME_NS) < PREFETCH_FRAME_NS
++    assert prefetch_budget(0, PREFETCH_FRAME_NS) == 8_000_000
++    assert prefetch_budget(4_000_000, PREFETCH_FRAME_NS) == 8_000_000
++    assert prefetch_budget(12_000_000, PREFETCH_FRAME_NS) == 2_000_000
++    assert prefetch_budget(16_000_000, PREFETCH_FRAME_NS) == 0
++    assert prefetch_budget(0, 8_000_000) == 2_000_000
++}
++
++test "predictive prefetch follows observed scroll direction and velocity" {
++    let first = prefetch_velocity_of(0, 0, 0, 80, 1_000_000_000, PREFETCH_FRAME_NS)
++    assert first == 5_000
++    let steady = prefetch_velocity_of(first, 80, 1_000_000_000, 80, 1_016_000_000, PREFETCH_FRAME_NS)
++    assert steady == 5_000
++    let faster = prefetch_velocity_of(steady, 80, 1_016_000_000, 160, 1_032_000_000, PREFETCH_FRAME_NS)
++    assert faster > steady
++    assert faster == 6_250
++    let reversed = prefetch_velocity_of(faster, 160, 1_032_000_000, -80, 1_048_000_000, PREFETCH_FRAME_NS)
++    assert reversed == -5_000
++    assert prefetch_velocity_of(reversed, -80, 1_048_000_000, 0, 1_064_000_000, PREFETCH_FRAME_NS) == 0
++}
++
++test "predictive prefetch bounds rows by velocity, idle budget and height" {
++    let fastest = prefetch_chunk(800, 10_000_000, 1_000_000, false, PREFETCH_FRAME_NS)
++    assert fastest == 88
++    assert prefetch_chunk(800, 1_000, 1_000_000, false, PREFETCH_FRAME_NS) == 32
++    let slower = prefetch_chunk(800, 10_000_000, 10_000_000, false, PREFETCH_FRAME_NS)
++    assert slower > 0 && slower < fastest
++    assert slower == 24
++    assert prefetch_chunk(800, 10_000_000, 0, false, PREFETCH_FRAME_NS) == 64
++    assert prefetch_chunk(800, 10_000_000, 16_000_000, false, PREFETCH_FRAME_NS) == 0
++    assert prefetch_chunk(800, 10_000_000, 16_000_000, true, PREFETCH_FRAME_NS) == 8
++    let faster_hz = prefetch_chunk(800, 10_000_000, 1_000_000, false, 8_333_333)
++    assert faster_hz > 0 && faster_hz < fastest
++    assert prefetch_chunk(16, 10_000_000, 1_000_000, false, PREFETCH_FRAME_NS) == 8
++    assert prefetch_chunk(4, 10_000_000, 16_000_000, false, PREFETCH_FRAME_NS) == 0
++    assert prefetch_chunk(4, 10_000_000, 16_000_000, true, PREFETCH_FRAME_NS) == 1
++}
++
++test "predictive prefetch target grows with velocity and stays within overscan" {
++    assert prefetch_target(1024, 1_000, PREFETCH_FRAME_NS) == 128
++    assert prefetch_target(1024, 5_000, PREFETCH_FRAME_NS) == 160
++    assert prefetch_target(1024, 100_000, PREFETCH_FRAME_NS) == 1024
++    assert prefetch_target(256, 100_000, PREFETCH_FRAME_NS) == 256
++    assert prefetch_target(0, 100_000, PREFETCH_FRAME_NS) == 0
++}
++
++test "predictive prefetch keeps the hard 32 MB retained budget" {
++    assert web.RETAINED_MAX_BYTES == 32_000_000
++    let wide = web.Retained.capacity(4096, 4096)
++    assert wide == 1953
++    assert wide.to_u64() * 4096u64 * 4u64 <= web.RETAINED_MAX_BYTES
++    assert web.Retained.capacity(800, 1120) == 2400
++    assert web.Retained.capacity(100, 1120) == 300
++}
++
++test "predictive prefetch arms from frame direction, latency, delay and wake" {
++    let tabs: Vec<Cdp> = []
++    tabs.push(Cdp {
++        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
++        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
++        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
++    })
++    assert prefetch_wake_of(tabs, 0, false) == std.u64.MAX
++    tabs[0].casts.push(Cast { session: 1, jpeg: false, quality: 80 })
++    let start = std.perf.now_ns()
++    prefetch_arm(mut tabs[0], 0, 80, start)
++    assert tabs[0].casts[0].prefetch && tabs[0].casts[0].last_shift == 80
++    assert tabs[0].casts[0].prefetch_velocity > 0
++    assert tabs[0].casts[0].prefetch_at > tabs[0].casts[0].prefetch_sample_at
++    assert tabs[0].casts[0].prefetch_at < tabs[0].casts[0].prefetch_sample_at + PREFETCH_FRAME_NS
++    let due = tabs[0].casts[0].prefetch_at
++    assert prefetch_wake_of(tabs, due - 1, false) == due
++    assert prefetch_wake_of(tabs, due + 1, false) == due + 1
++    // While input, active scripts or network loads are busy, an overdue prefetch must not wake the loop.
++    assert prefetch_wake_of(tabs, due + 1, true) == std.u64.MAX
++    prefetch_arm(mut tabs[0], 0, -40, std.perf.now_ns())
++    assert tabs[0].casts[0].last_shift == -40 && tabs[0].casts[0].prefetch_velocity < 0
++    // An explicit refresh rate shortens the frame budget used for the prefetch delay.
++    tabs[0].casts[0].refresh_milli_hz = 120_000
++    prefetch_arm(mut tabs[0], 0, 40, std.perf.now_ns())
++    assert tabs[0].casts[0].prefetch_at < tabs[0].casts[0].prefetch_sample_at + 8_333_333
++    prefetch_disarm(mut tabs[0], 0)
++    assert !tabs[0].casts[0].prefetch && tabs[0].casts[0].last_shift == 0 && tabs[0].casts[0].prefetch_velocity == 0
++    assert prefetch_wake_of(tabs, 0, false) == std.u64.MAX
++}
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index f368b76..7302256 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -26,9 +26,16 @@ priv struct Cast {
+     frame_bottom: u32 = 0
+     /// A Blood.scrollPreview was emitted after the last authoritative frame.
+     preview_pending: bool = false
+-    /// One bounded overscan chunk is ready after the scroll settles.
++    /// A bounded overscan chunk may be prefetched on an idle turn.
+     prefetch: bool = false
+     prefetch_at: u64 = 0
++    /// Observed scroll velocity in signed device rows per second, and the
++    /// previous sample used to derive it.
++    prefetch_velocity: i64 = 0
++    prefetch_sample_rows: i32 = 0
++    prefetch_sample_at: u64 = 0
++    /// Measured duration of the last raster paint for this cast, in nanoseconds.
++    prefetch_paint_ns: u64 = 0
+     /// Bounded overscan strip cache for this cast's output geometry.
+     retained: web.Retained = web.Retained.new()
+     session: u32
+@@ -72,10 +79,22 @@ priv const CAST_LOOK: u64 = 250_000_000
+ /// Accepted `bloodRefreshMilliHz` range: 23 to 500 Hz, including fractional rates such as 59940.
+ priv const CAST_MIN_MILLI_HZ: u64 = 23_000
+ priv const CAST_MAX_MILLI_HZ: u64 = 500_000
++/// Direct screencast frame interval in nanoseconds; also the idle-budget base.
++priv const PREFETCH_FRAME_NS: u64 = CAST_DIRECT_GAP
+ /// Device rows painted by one idle prefetch turn, bounding input latency.
+ priv const PREFETCH_ROWS: u64 = 128
+-/// Quiet time after a scroll frame before its overscan is prefetched.
+-priv const PREFETCH_DELAY_NS: u64 = 32_000_000
++/// Smallest useful speculative strip when some idle budget is available.
++priv const PREFETCH_MIN_ROWS: u64 = 32
++/// Paint cost assumed until a raster paint has been measured for this cast.
++priv const PREFETCH_DEFAULT_PAINT_NS: u64 = 4_000_000
++/// Shortest quiet delay before a scroll frame's overscan is prefetched. It is
++/// kept well below one frame so continuous scrolling still gets prefetch turns.
++priv const PREFETCH_DELAY_NS: u64 = 4_000_000
++/// Direct frames of predicted scrolling covered by the overscan target.
++priv const PREFETCH_LOOKAHEAD: u64 = 2
++/// Quiet time after which a low-budget paint may still speculate, because the
++/// scroll has stopped and no new frame is about to be delayed.
++priv const PREFETCH_QUIET_NS: u64 = 24_000_000
+ 
+ /// Nanoseconds between pictures for a refresh rate in millihertz, rounded to the nearest nanosecond.
+ priv fn refresh_interval(milli_hz: u64) -> u64 {
+@@ -454,37 +473,175 @@ priv fn fixed_bands(mut p: web.Page, delta: i32) -> (u32, u32, bool) {
+     (css_rows(bt, p.host.o.scale), css_rows(bb, p.host.o.scale), true)
+ }
+ 
+-/// Warm one bounded chunk of the overscan cache in the direction of the last
+-/// scroll, now that the page loop is idle. Painting stays outside cast_one so
+-/// queued input is handled before any speculative strip.
++/// Spare nanoseconds in one cast frame after the last measured paint.
++priv fn prefetch_spare(paint_ns: u64, frame_ns: u64) -> u64 {
++    let frame = if frame_ns == 0 { PREFETCH_FRAME_NS } else { frame_ns }
++    let paint = if paint_ns == 0 { PREFETCH_DEFAULT_PAINT_NS } else { paint_ns }
++    if frame <= paint { 0 } else { frame - paint }
++}
++
++/// Delay before speculative work after a frame. It waits briefly for input to
++/// coalesce but never past half the spare budget, so continuous scrolling gets
++/// prefetch turns instead of waiting for a quiet interval.
++priv fn prefetch_delay(paint_ns: u64, frame_ns: u64) -> u64 {
++    let spare = prefetch_spare(paint_ns, frame_ns)
++    if spare == 0 { return PREFETCH_DELAY_NS }
++    std.num.min(PREFETCH_DELAY_NS, spare / 2)
++}
++
++/// Idle budget left for a speculative strip after the delay.
++priv fn prefetch_budget(paint_ns: u64, frame_ns: u64) -> u64 {
++    let spare = prefetch_spare(paint_ns, frame_ns)
++    let delay = prefetch_delay(paint_ns, frame_ns)
++    if spare <= delay { 0 } else { spare - delay }
++}
++
++/// Signed device rows per second from the latest scroll frame, smoothing
++/// consecutive frames in one direction and resetting immediately on reversal.
++priv fn prefetch_velocity_of(previous: i64, last_rows: i32, last_at: u64, shift: i32, now: u64, frame_ns: u64) -> i64 {
++    if shift == 0 { return 0 }
++    let frame = if frame_ns == 0 { PREFETCH_FRAME_NS } else { frame_ns }
++    let rows = if shift < 0 { (0 - shift).to_u64() } else { shift.to_u64() }
++    let safe_rows = std.num.min(rows, 1_000_000)
++    let elapsed = if last_at != 0 && now > last_at { now - last_at } else { 0 }
++    let same = last_at != 0 && elapsed > 0 && elapsed <= 1_000_000_000 &&
++        ((last_rows > 0 && shift > 0) || (last_rows < 0 && shift < 0))
++    let dt = if same { std.num.max(elapsed, 1_000_000) } else { frame }
++    let speed = std.num.min(safe_rows * 1_000_000_000 / dt, 1_000_000)
++    let signed = if shift > 0 { speed.to_i64() } else { (0 - speed.to_i64()) }
++    if same && ((previous > 0 && signed > 0) || (previous < 0 && signed < 0)) {
++        return (previous * 3 + signed) / 4
++    }
++    signed
++}
++
++/// Device rows the next predicted frame(s) may need, in the current direction,
++/// bounded by the overscan window.
++priv fn prefetch_target(over: i64, velocity: i64, frame_ns: u64) -> i64 {
++    if over <= 0 { return 0 }
++    let frame = if frame_ns == 0 { PREFETCH_FRAME_NS } else { frame_ns }
++    let speed = std.num.min(if velocity < 0 { (0 - velocity).to_u64() } else { velocity.to_u64() }, 1_000_000)
++    let predicted = speed * frame * PREFETCH_LOOKAHEAD / 1_000_000_000
++    let wanted = std.num.max(predicted, PREFETCH_ROWS)
++    let capped = std.num.min(wanted, over.to_u64())
++    let aligned = (capped + 7) / 8 * 8
++    std.num.min(aligned, over.to_u64()).to_i64()
++}
++
++/// Rows to paint in one idle turn: the smaller of the velocity prediction and
++/// what the available idle budget can afford at the last measured paint rate.
++/// Returns 0 when nothing fits and the scroll is still active.
++priv fn prefetch_chunk(height: u32, velocity: i64, paint_ns: u64, quiet: bool, frame_ns: u64) -> u32 {
++    if height == 0 { return 0 }
++    let h = height.to_u64()
++    if h < 8 {
++        if prefetch_budget(paint_ns, frame_ns) > 0 || quiet { return 1 }
++        return 0
++    }
++    let frame = if frame_ns == 0 { PREFETCH_FRAME_NS } else { frame_ns }
++    let max_rows = std.num.max(std.num.min(PREFETCH_ROWS, h) / 8 * 8, 8)
++    let budget = prefetch_budget(paint_ns, frame)
++    let budget_rows = max_rows * budget / frame
++    let speed = std.num.min(if velocity < 0 { (0 - velocity).to_u64() } else { velocity.to_u64() }, 1_000_000)
++    let predicted = speed * frame / 1_000_000_000
++    let wanted = std.num.min(max_rows, std.num.max(predicted, PREFETCH_MIN_ROWS))
++    let allowed = std.num.min(wanted, budget_rows)
++    if allowed < 8 {
++        if !quiet { return 0 }
++        // The scroll has stopped, so a minimum phase-aligned strip cannot delay
++        // a new frame; input is still checked again by the caller.
++        return 8
++    }
++    (allowed / 8 * 8).to_u32()
++}
++
++/// Record a published scroll frame and arm bounded predictive prefetch.
++priv fn prefetch_arm(mut c: Cdp, i: u64, shift: i32, started: u64) {
++    let now = std.perf.now_ns()
++    if started != 0 && now > started { c.casts[i].prefetch_paint_ns = now - started }
++    let frame = cast_interval(c.casts[i].refresh_milli_hz, true)
++    let velocity = prefetch_velocity_of(c.casts[i].prefetch_velocity, c.casts[i].prefetch_sample_rows,
++        c.casts[i].prefetch_sample_at, shift, now, frame)
++    c.casts[i].prefetch_velocity = velocity
++    c.casts[i].prefetch_sample_rows = shift
++    c.casts[i].prefetch_sample_at = now
++    c.casts[i].last_shift = shift
++    c.casts[i].prefetch = shift != 0
++    if shift != 0 { c.casts[i].prefetch_at = now + prefetch_delay(c.casts[i].prefetch_paint_ns, frame) }
++}
++
++/// Drop predictive state after a frame that cannot use retained scrolling.
++priv fn prefetch_disarm(mut c: Cdp, i: u64) {
++    c.casts[i].prefetch = false
++    c.casts[i].last_shift = 0
++    c.casts[i].prefetch_velocity = 0
++    c.casts[i].prefetch_sample_rows = 0
++    c.casts[i].prefetch_sample_at = 0
++}
++
++/// Earliest moment a cast wants its next speculative prefetch turn, or
++/// `std.u64.MAX` when no cast has speculative work armed. A due deadline is
++/// clamped to `now` only while the page is idle; while queued input, popup
++/// notes, active scripts or network work already wake the loop, an overdue
++/// prefetch never shortens the wait and cannot become a busy spin.
++priv fn prefetch_wake_of(tabs: Vec<Cdp>, now: u64, busy: bool) -> u64 {
++    if busy { return std.u64.MAX }
++    let wake = std.u64.MAX
++    for k in 0..tabs.len() {
++        for i in 0..tabs[k].casts.len() {
++            let x: view Cast = tabs[k].casts[i]
++            if !x.prefetch { continue }
++            let at = if x.prefetch_at > now { x.prefetch_at } else { now }
++            if at < wake { wake = at }
++        }
++    }
++    wake
++}
++
++/// The page loop's wake for speculative prefetching. While any input or script
++/// work is pending the loop is already busy with that work, so leave its sleep
++/// alone instead of returning a due/past prefetch deadline.
++priv fn cast_prefetch_wake(tabs: Vec<Cdp>, p: web.Page, now: u64) -> u64 {
++    let busy = !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || p.host.active != 0 ||
++        (!p.host.tops.is_empty() && !p.host.io.tap.notes.is_empty())
++    prefetch_wake_of(tabs, now, busy)
++}
++
++/// Warm one bounded chunk of the overscan cache in the observed scroll
++/// direction, sized by velocity, available idle budget and the measured last
++/// paint latency. Painting stays outside cast_one so queued input is handled
++/// before any speculative strip.
+ priv fn prefetch_rows(mut p: web.Page, mut c: Cdp, i: u64) -> bool needs { std.tasks.Tasks } {
+     if !c.casts[i].prefetch { return false }
++    // Never preempt a queued command, input event, popup note or page script.
++    if !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || p.host.active != 0 { return false }
++    if !p.host.tops.is_empty() && !p.host.io.tap.notes.is_empty() { return false }
+     let scene = c.casts[i].scene
+     let shift = c.casts[i].last_shift
+     if scene == 0 || c.casts[i].frame_key != scene || shift == 0 {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     if c.casts[i].loader != c.frames[0].loader ||
+        p.host.view.style_pass != c.casts[i].style_pass ||
+        p.host.db.version != c.casts[i].fonts {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+-    if std.perf.now_ns() < c.casts[i].prefetch_at { return false }
+-    if !p.host.tools.wire.is_empty() || p.host.active != 0 { return false }
++    let now = std.perf.now_ns()
++    if now < c.casts[i].prefetch_at { return false }
+     let width = c.casts[i].last_w
+     let height = c.casts[i].last_h
+     let scale = c.casts[i].scale
+     let clip_x = c.casts[i].origin_x
+     let clip_w = c.casts[i].origin_w
+     if width == 0 || height == 0 || clip_w <= 0.0 || scale < 1.0 || scale > 4.0 {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     let y = c.casts[i].origin_y
+     if y != y.round() || y < 0.0 || y >= 1048576.0 {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     let was = p.host.o.scale
+@@ -492,9 +649,12 @@ priv fn prefetch_rows(mut p: web.Page, mut c: Cdp, i: u64) -> bool needs { std.t
+     defer { p.host.o.scale = was }
+     // The scroll may have moved again before this cast turn; let cast_one update it.
+     let now_y = if c.casts[i].snap_scroll { (p.host.view.scroll.y * scale).round() } else { p.host.view.scroll.y * scale }
+-    if now_y != y { return false }
++    if now_y != y {
++        c.casts[i].prefetch_at = now + PREFETCH_DELAY_NS
++        return false
++    }
+     if p.host.scroll_scene() != scene {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     let t = y.round().to_i64()
+@@ -502,35 +662,54 @@ priv fn prefetch_rows(mut p: web.Page, mut c: Cdp, i: u64) -> bool needs { std.t
+     // painted at another scroll origin keep the same dither phase.
+     let over = ((std.num.min(std.num.max(height / 2, 128), 1024) / 8) * 8).to_i64()
+     let dithers = p.host.scroll_dithers()
+-    let chunk: i64 = if height >= 8 {
+-        std.num.max(std.num.min(PREFETCH_ROWS, height.to_u64()) / 8 * 8, 8).to_i64()
+-    } else { 1 }
++    let frame = cast_interval(c.casts[i].refresh_milli_hz, true)
++    let quiet = c.casts[i].prefetch_sample_at != 0 &&
++        now > c.casts[i].prefetch_sample_at + PREFETCH_QUIET_NS
++    let chunk = prefetch_chunk(height, c.casts[i].prefetch_velocity, c.casts[i].prefetch_paint_ns, quiet, frame)
++    if chunk == 0 {
++        // No idle budget now: back off without painting or spinning. A later
++        // frame re-arms with fresh velocity; a quiet page may still use the
++        // minimum strip once scrolling has paused.
++        let quiet_at = if c.casts[i].prefetch_sample_at != 0 {
++            c.casts[i].prefetch_sample_at + PREFETCH_QUIET_NS + 1
++        } else { now + PREFETCH_DELAY_NS }
++        c.casts[i].prefetch_at = std.num.max(now + PREFETCH_DELAY_NS, quiet_at)
++        return false
++    }
++    let cap = web.Retained.capacity(height, width).to_i64()
++    let target = std.num.min(prefetch_target(over, c.casts[i].prefetch_velocity, frame), cap)
++    let target = if height >= 8 { target / 8 * 8 } else { target }
++    if target <= 0 || height >= 8 && target < 8 {
++        prefetch_disarm(mut c, i)
++        return false
++    }
++    let strip = std.num.min(chunk.to_i64(), target)
+     let start: i64 = 0
+     let count: u32 = 0
+     if shift > 0 {
+         // Rows below the viewport are pure content, even with a fixed bottom band.
+         let from = t + height.to_i64()
+         let max_row = (p.host.view.tree.page.h * scale).ceil().to_i64()
+-        let end = std.num.min(from + over, max_row)
+-        if end <= from { c.casts[i].prefetch = false; return false }
++        let end = std.num.min(from + target, max_row)
++        if end <= from { prefetch_disarm(mut c, i); return false }
+         let at = from
+         if c.casts[i].retained.covers(scene, width, height, scale, clip_x, from, 1) {
+             let cached_end = c.casts[i].retained.base + c.casts[i].retained.rows.to_i64()
+             if cached_end > at { at = cached_end }
+         }
+-        if at >= end { c.casts[i].prefetch = false; return false }
++        if at >= end { prefetch_disarm(mut c, i); return false }
+         start = at
+-        count = std.num.min(chunk.to_u64(), (end - at).to_u64()).to_u32()
++        count = std.num.min(strip, end - at).to_u32()
+     } else {
+         // Rows above the viewport are pure content, even with a fixed top band.
+         // Prefer the rows nearest the viewport for the next upward scroll.
+         let floor = if dithers { t % 8 } else { 0 }
+-        let want_lo = std.num.max(t - over, floor)
+-        if want_lo >= t { c.casts[i].prefetch = false; return false }
++        let want_lo = std.num.max(t - target, floor)
++        if want_lo >= t { prefetch_disarm(mut c, i); return false }
+         let hi = t
+         let picked = false
+         while hi > want_lo {
+-            let cand = std.num.max(want_lo, hi - chunk)
++            let cand = std.num.max(want_lo, hi - strip)
+             if !c.casts[i].retained.covers(scene, width, height, scale, clip_x, cand, (hi - cand).to_u32()) {
+                 start = cand
+                 count = (hi - cand).to_u32()
+@@ -539,45 +718,57 @@ priv fn prefetch_rows(mut p: web.Page, mut c: Cdp, i: u64) -> bool needs { std.t
+             }
+             hi = cand
+         }
+-        if !picked { c.casts[i].prefetch = false; return false }
++        if !picked { prefetch_disarm(mut c, i); return false }
+     }
+-    if count == 0 { c.casts[i].prefetch = false; return false }
++    if count == 0 { prefetch_disarm(mut c, i); return false }
+     // Ordered dithering is relative to the surface origin. A cached strip is
+     // only usable at a future whole-shift scroll when its first row has the
+     // same phase as the viewport origin.
+     if dithers && (start - t) % 8 != 0 {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     let rect = base.Rect { x: clip_x, y: start.to_f32() / scale, w: clip_w, h: count.to_f32() / scale }
++    let paint_at = std.perf.now_ns()
+     let shot = try screenshot(mut p, rect, false)
++    let painted = std.perf.now_ns()
++    if painted > paint_at { c.casts[i].prefetch_paint_ns = painted - paint_at }
+     let raster.Bitmap { w, h, px } = match move shot {
+         .Ok(m) => move m
+-        .Err(_) => { c.casts[i].prefetch = false; return false }
++        .Err(_) => { prefetch_disarm(mut c, i); return false }
+     }
+     if w != width || h != count || p.host.db.version != c.casts[i].fonts {
+-        c.casts[i].prefetch = false
++        prefetch_disarm(mut c, i)
+         return false
+     }
+     c.casts[i].retained.store(scene, width, height, scale, clip_x, start, count, move px)
++    if !c.casts[i].retained.covers(scene, width, height, scale, clip_x, start, count) {
++        prefetch_disarm(mut c, i)
++        return false
++    }
++    // Pace the next chunk by the measured paint time; keep prefetch armed so
++    // later idle turns can fill the bounded prediction target.
++    c.casts[i].prefetch_at = painted + prefetch_delay(c.casts[i].prefetch_paint_ns, frame)
+     true
+ }
+ 
+ /// Offer casts one bounded prefetch chunk on an idle turn, when no command,
+ /// event or network work is waiting.
+ priv fn cast_prefetch(mut tabs: Vec<Cdp>, mut p: web.Page) needs { std.tasks.Tasks } {
++    if !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || p.host.active != 0 { return }
++    if !p.host.tops.is_empty() && !p.host.io.tap.notes.is_empty() { return }
+     let keep = p.top
+     for k in 0..tabs.len() {
+         if tabs[k].casts.is_empty() { continue }
+         use_tab(mut tabs[k], mut p)
+         for i in 0..tabs[k].casts.len() {
++            if !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || p.host.active != 0 { break }
+             if prefetch_rows(mut p, mut tabs[k], i) {
+                 if p.top != keep { p.top = keep; p.host.enter(keep) }
+                 return
+             }
+-            if !p.host.tools.wire.is_empty() { break }
+         }
+-        if !p.host.tools.wire.is_empty() { break }
++        if !p.host.tools.wire.is_empty() || !p.host.tools.events.is_empty() || p.host.active != 0 { break }
+     }
+     if p.top != keep { p.top = keep; p.host.enter(keep) }
+ }
+@@ -611,6 +802,7 @@ priv fn send_bars(mut c:Cdp, p:web.Page, i:u64) {
+ }
+ 
+ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks, Replies } {
++    let paint_start = std.perf.now_ns()
+     // A turn may have changed the DOM without reading geometry. The
+     // renderer consumes an existing layout; don't paint the last one and
+     // then mark the new version as seen.
+@@ -755,8 +947,7 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+             c.casts[i].scene = scene
+             c.casts[i].frame_key = scene
+             publish_rows(mut c, i, sent, shift, top_rows, bottom_rows)
+-            c.casts[i].prefetch = true
+-            c.casts[i].prefetch_at = std.perf.now_ns() + PREFETCH_DELAY_NS
++            prefetch_arm(mut c, i, shift, paint_start)
+             p.host.o.scale = was
+             return
+         }
+@@ -873,11 +1064,9 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+             (shift % 8 == 0 && height % 8 == 0 && full_top % 8 == 0 && full_bottom % 8 == 0)
+         let want_prefetch = eligible && aligned && scene != 0 && full_bands_ok && dither_ok && shift != 0
+         if want_prefetch {
+-            c.casts[i].last_shift = shift
+-            c.casts[i].prefetch = true
+-            c.casts[i].prefetch_at = std.perf.now_ns() + PREFETCH_DELAY_NS
++            prefetch_arm(mut c, i, shift, paint_start)
+         } else {
+-            c.casts[i].prefetch = false
++            prefetch_disarm(mut c, i)
+         }
+         p.host.o.scale = was
+         return
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index 33346cc..4481ff0 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -371,6 +371,12 @@ priv fn retained_cap(height: u32, width: u32) -> u32 {
+     std.num.min(by_bytes, by_view)
+ }
+ 
++/// Maximum rows a prefetch may retain for this output geometry. The hard
++/// `RETAINED_MAX_BYTES` budget still applies inside `Retained.store`.
++pub fn Retained.capacity(height: u32, width: u32) -> u32 {
++    retained_cap(height, width)
++}
++
+ pub fn Retained.store(mut r: Retained, key: u64, width: u32, height: u32, scale: f32, clip_x: f32, start: i64, rows: u32, move px: Vec<u8>) {
+     if rows == 0 || key == 0 { return }
+     let stride = width.to_u64() * 4u64
