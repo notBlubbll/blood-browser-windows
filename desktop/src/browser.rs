@@ -280,6 +280,9 @@ enum Request {
     Check,
     /// Page cursor query tagged with its tab session and cursor generation.
     Cursor(String, u64),
+    /// Advisory `Blood.setRefreshRate` command. Its reply does not change page
+    /// state and its failure does not surface as a page error.
+    RefreshRate,
 }
 
 /// Route a failed command reply to the tab that owns it. Returns true when
@@ -682,6 +685,47 @@ pub fn parse_preview(
     })
 }
 
+/// The next positive display refresh rate in millihertz, or `None` when the
+/// observation is unknown (0) or unchanged.
+fn next_refresh_millihz(current: u32, observed: u32) -> Option<u32> {
+    (observed != 0 && observed != current).then_some(observed)
+}
+
+fn refresh_rate_params(millihz: u32) -> Value {
+    json!({"bloodRefreshMilliHz": millihz})
+}
+
+/// `Page.startScreencast` parameters. `bloodRefreshMilliHz` is optional and
+/// only carried once the shell has reported a real monitor rate.
+fn screencast_params(
+    refresh_millihz: u32,
+    surface: &str,
+    incremental: bool,
+    scrollbars: bool,
+) -> Value {
+    let mut params = json!({
+        "format": "png",
+        "maxFramesInFlight": 1,
+        "bloodSurface": surface,
+        "bloodIncremental": incremental,
+        "bloodSnapScroll": true,
+        "bloodScrollbars": scrollbars,
+    });
+    if refresh_millihz != 0 {
+        params["bloodRefreshMilliHz"] = json!(refresh_millihz);
+    }
+    params
+}
+
+/// Replies that are advisory: neither their success nor their failure may
+/// force a Blood UI repaint or surface as a page error.
+fn advisory_request(request: Option<&Request>) -> bool {
+    matches!(
+        request,
+        Some(Request::Cursor(..)) | Some(Request::RefreshRate)
+    )
+}
+
 pub struct Browser {
     pub engine: Engine,
     pub tabs: Vec<Tab>,
@@ -691,6 +735,9 @@ pub struct Browser {
     pub size: [usize; 2],
     pub dpi: u32,
     resize_in_flight: Option<(u64, [usize; 2], u32)>,
+    /// Current display refresh rate in millihertz; 0 means not yet known, in
+    /// which case `Page.startScreencast` omits the optional parameter.
+    refresh_millihz: u32,
     pub pixels: Option<surface::Bitmap>,
     pub damage: Option<[i64; 3]>,
     /// Stationary rows certified by the current `Blood.frame`.
@@ -744,6 +791,7 @@ impl Browser {
             size: [1080, 640],
             dpi: 96,
             resize_in_flight: None,
+            refresh_millihz: 0,
             pixels: None,
             damage: None,
             scroll: Scroll::default(),
@@ -983,6 +1031,26 @@ impl Browser {
     pub fn page_cursor(&self) -> u64 {
         self.cursor.code
     }
+    /// Current display refresh rate in millihertz (0 while unknown).
+    pub fn refresh_millihz(&self) -> u32 {
+        self.refresh_millihz
+    }
+    /// Adopt a newly observed monitor refresh rate. The value is remembered
+    /// for future `Page.startScreencast` calls on any tab and, when the active
+    /// tab already has a session, the engine is told once with
+    /// `Blood.setRefreshRate`. Unchanged or unknown (0) observations do
+    /// nothing and request no repaint.
+    pub fn set_refresh_millihz(&mut self, observed: u32) -> bool {
+        let Some(rate) = next_refresh_millihz(self.refresh_millihz(), observed) else {
+            return false;
+        };
+        self.refresh_millihz = rate;
+        let id = self.command("Blood.setRefreshRate", refresh_rate_params(rate));
+        if id != 0 {
+            self.pending.insert(id, Request::RefreshRate);
+        }
+        true
+    }
     fn pump_cursor(&mut self, now: Instant) {
         self.cursor.tick(now);
         let Some(pos) = self.cursor.ready(now) else { return };
@@ -1089,11 +1157,16 @@ impl Browser {
             .as_ref()
             .map(|s| s.key.clone())
             .unwrap_or_default();
+        // The current monitor rate travels with every new cast so it persists
+        // across tab switches; later changes use Blood.setRefreshRate.
         self.command(
             "Page.startScreencast",
-            json!({"format":"png","maxFramesInFlight":1,"bloodSurface":key,
-                   "bloodIncremental":self.incremental,"bloodSnapScroll":true,
-                   "bloodScrollbars":self.bar_metrics.is_some()}),
+            screencast_params(
+                self.refresh_millihz,
+                &key,
+                self.incremental,
+                self.bar_metrics.is_some(),
+            ),
         );
     }
     pub fn warn(&mut self, msg: &str) {
@@ -1153,6 +1226,9 @@ impl Browser {
                     // The cursor is advisory: a destroyed execution context or
                     // navigation race must not surface as a page error.
                     self.cursor.failed(id);
+                } else if matches!(&pending, Some(Request::RefreshRate)) {
+                    // The refresh rate is advisory too: an engine that does not
+                    // implement Blood.setRefreshRate must not show an error.
                 } else if apply_reply_error(
                     &mut self.tabs,
                     self.active,
@@ -1267,6 +1343,7 @@ impl Browser {
                         self.cursor.finish(id, 0);
                     }
                 }
+                Some(Request::RefreshRate) => {}
                 None => {}
             }
             return;
@@ -1500,24 +1577,32 @@ impl Browser {
             }
         }
     }
+    /// Drain available engine events in order. A certified preview is left in
+    /// `scroll_preview` when no newer frame is queued yet so the shell can
+    /// present it immediately; when an authoritative frame is already queued,
+    /// it is processed in the same batch and supersedes the preview. Raw
+    /// shared frames are never acknowledged here: `read_frame` copies them
+    /// first and then sends `Page.screencastFrameAck`, keeping shared-memory
+    /// access valid.
     pub fn drain(&mut self) -> bool {
         let mut changed = false;
         for _ in 0..256 {
             let Ok(v) = self.engine.events.try_recv() else {
                 break;
             };
-            let cursor_reply = v["id"]
-                .as_u64()
-                .is_some_and(|id| matches!(self.pending.get(&id), Some(Request::Cursor(..))));
+            let pending = v["id"].as_u64().and_then(|id| self.pending.get(&id));
+            let cursor_reply = matches!(pending, Some(Request::Cursor(..)));
+            let advisory = advisory_request(pending);
             let before = self.cursor.code;
             let error = v.get("error").is_some() || v["result"].get("errorText").is_some();
-            // Mouse movement, screencast ACKs and viewport changes return
-            // empty replies. Process them without rebuilding the entire UI.
+            // Mouse movement, screencast ACKs, refresh-rate replies and
+            // viewport changes return empty replies. Process them without
+            // rebuilding the entire UI.
             changed |= v.get("method").is_some_and(|m| m != "Page.frameResized")
-                || (!cursor_reply && error)
+                || (!advisory && error)
                 || v["id"].as_u64().is_some_and(|id| {
                     self.pending.contains_key(&id)
-                        && !matches!(self.pending.get(&id), Some(Request::Cursor(..)))
+                        && !advisory_request(self.pending.get(&id))
                 });
             self.event(v);
             if cursor_reply {
@@ -2391,4 +2476,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn screencast_params_carry_an_optional_integer_refresh_rate() {
+        let unknown = screencast_params(0, "key", true, true);
+        assert!(unknown.get("bloodRefreshMilliHz").is_none());
+        assert_eq!(unknown["format"], "png");
+        assert_eq!(unknown["maxFramesInFlight"], 1);
+        assert_eq!(unknown["bloodSurface"], "key");
+        assert_eq!(unknown["bloodIncremental"], json!(true));
+        assert_eq!(unknown["bloodSnapScroll"], json!(true));
+        assert_eq!(unknown["bloodScrollbars"], json!(true));
+
+        let known = screencast_params(60_000, "next", false, false);
+        assert_eq!(known["bloodRefreshMilliHz"], json!(60_000));
+        assert!(known["bloodRefreshMilliHz"].is_u64());
+        assert_eq!(known["bloodSurface"], "next");
+        assert_eq!(known["bloodIncremental"], json!(false));
+        assert_eq!(known["bloodScrollbars"], json!(false));
+    }
+
+    #[test]
+    fn refresh_rate_reports_only_real_changes() {
+        assert_eq!(next_refresh_millihz(0, 0), None);
+        assert_eq!(next_refresh_millihz(0, 60_000), Some(60_000));
+        assert_eq!(next_refresh_millihz(60_000, 60_000), None);
+        assert_eq!(next_refresh_millihz(60_000, 143_981), Some(143_981));
+        // A failed monitor query must not reset the known rate.
+        assert_eq!(next_refresh_millihz(60_000, 0), None);
+        assert_eq!(
+            refresh_rate_params(143_981),
+            json!({"bloodRefreshMilliHz": 143_981})
+        );
+    }
+
+    #[test]
+    fn refresh_rate_reply_is_advisory() {
+        assert!(advisory_request(Some(&Request::RefreshRate)));
+        assert!(advisory_request(Some(&Request::Cursor("s".into(), 1))));
+        assert!(!advisory_request(Some(&Request::Copy)));
+        assert!(!advisory_request(Some(&Request::FrameTree("s".into()))));
+        assert!(!advisory_request(None));
+    }
+
 }

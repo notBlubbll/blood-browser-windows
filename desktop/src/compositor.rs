@@ -4,10 +4,13 @@
 //!
 //! Engine-certified scrolls may designate stationary top/bottom rows
 //! (`scrollTopRows`/`scrollBottomRows`). Retained texture rows outside the
-//! viewport are kept as overscan so an authoritative `Blood.scrollPreview`
-//! can be composited on the GPU before the next frame arrives. Previews never
-//! replace authoritative rows: the next `Blood.frame` rebuilds from the
-//! authoritative base and always wins.
+//! viewport are kept as a rolling overscan window so an authoritative
+//! `Blood.scrollPreview` can be composited on the GPU before the next frame
+//! arrives. Previews never replace authoritative rows: the next `Blood.frame`
+//! rebuilds from the authoritative base and always wins. Offscreen slices
+//! farthest from the viewport are recycled first to stay within the two-frame
+//! texture budget, and fragmented visible bands are compacted into a bounded
+//! upload instead of forcing a complete frame rebuild.
 
 use crate::surface::Scroll;
 
@@ -209,10 +212,10 @@ fn add_visible(out: &mut Vec<Band>, slice: Slice, lo: i64, hi: i64, h: i64) {
     });
 }
 
-/// Build the visible, sorted, gap-free band list the Blood UI draws. Returns
-/// `None` when the slices do not cover every visible row exactly once or when
-/// they cannot be represented within the UI's draw budget.
-fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>> {
+/// Build the visible, sorted, gap-free band list the Blood UI draws, without
+/// enforcing the draw budget. Returns `None` when the slices do not cover every
+/// visible row exactly once or name an invalid texture range.
+fn collect_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>> {
     if h == 0 {
         return Some(Vec::new());
     }
@@ -234,15 +237,29 @@ fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>>
         }
     }
     bands.sort_by_key(|b| (b.y, b.slot, b.source));
-    let mut bands = merge_bands(bands);
+    let bands = merge_bands(bands);
     let mut cursor = 0usize;
     for b in &bands {
-        if b.y != cursor || b.rows == 0 {
+        if b.y != cursor
+            || b.rows == 0
+            || b.source.checked_add(b.rows)? > b.height
+        {
             return None;
         }
         cursor += b.rows;
     }
-    if cursor != h || bands.len() > MAX_BANDS {
+    if cursor != h {
+        return None;
+    }
+    Some(bands)
+}
+
+/// Apply the UI's draw budget and the single-band UV workaround.
+fn finalize_bands(mut bands: Vec<Band>, h: usize) -> Option<Vec<Band>> {
+    if h == 0 {
+        return Some(Vec::new());
+    }
+    if bands.len() > MAX_BANDS {
         return None;
     }
     if bands.len() == 1 && !bands[0].is_full_page(h) {
@@ -268,6 +285,144 @@ fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>>
         return None;
     }
     Some(bands)
+}
+
+/// Build the visible, sorted, gap-free band list the Blood UI draws. Returns
+/// `None` when the slices do not cover every visible row exactly once or when
+/// they cannot be represented within the UI's draw budget.
+fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>> {
+    let bands = collect_bands(slices, scroll, h)?;
+    finalize_bands(bands, h)
+}
+
+fn interval_distance(a: i64, b: i64, lo: i64, hi: i64) -> i64 {
+    if b <= lo {
+        (lo - b).max(1)
+    } else if hi <= a {
+        (a - hi).max(1)
+    } else {
+        0
+    }
+}
+
+/// Distance in frame rows between a slice and the visible part of the
+/// viewport. Zero means the slice contributes visible rows.
+fn slice_distance(s: Slice, scroll: Scroll, h: usize) -> i64 {
+    let top = scroll.top_rows as i64;
+    let bottom = scroll.bottom_rows as i64;
+    let hi = h as i64;
+    if top < 0 || bottom < 0 || top + bottom >= hi {
+        return 0;
+    }
+    let moving_hi = hi - bottom;
+    if s.fixed {
+        let mut best = i64::MAX;
+        if top > 0 {
+            best = best.min(interval_distance(s.y, s.end(), 0, top));
+        }
+        if bottom > 0 {
+            best = best.min(interval_distance(s.y, s.end(), moving_hi, hi));
+        }
+        best
+    } else {
+        interval_distance(s.y, s.end(), top, moving_hi)
+    }
+}
+
+fn slice_visible(s: Slice, scroll: Scroll, h: usize) -> bool {
+    slice_distance(s, scroll, h) == 0
+}
+
+/// Drop offscreen overscan until the slice count and active texture rows fit
+/// the compositor limits. Visible rows are never evicted; returns `None` when
+/// they alone exceed the limits and a larger upload/compaction is required.
+fn fit_slices(mut slices: Vec<Slice>, scroll: Scroll, h: usize) -> Option<Vec<Slice>> {
+    slices.retain(|s| s.rows > 0);
+    let max_rows = h.saturating_mul(TEXTURE_FRAMES);
+    loop {
+        let over_len = slices.len() > MAX_SLICES;
+        let over_rows = resident_rows(&slices) > max_rows;
+        if !over_len && !over_rows {
+            return Some(slices);
+        }
+        if over_rows {
+            // Evict the whole slot whose slices are farthest from the
+            // viewport. A slot with visible rows must stay until an upload
+            // covers those rows.
+            let mut victim: Option<(i64, usize, u32)> = None;
+            let mut considered = 0u64;
+            for s in &slices {
+                if considered & (1u64 << s.slot) != 0 {
+                    continue;
+                }
+                considered |= 1u64 << s.slot;
+                let mut min_distance = i64::MAX;
+                for other in slices.iter().filter(|o| o.slot == s.slot) {
+                    min_distance = min_distance.min(slice_distance(*other, scroll, h));
+                }
+                if min_distance == 0 {
+                    continue;
+                }
+                let key = (min_distance, s.height, s.slot);
+                if victim.map_or(true, |best| key > best) {
+                    victim = Some(key);
+                }
+            }
+            let Some((_, _, slot)) = victim else {
+                return None;
+            };
+            slices.retain(|s| s.slot != slot);
+        } else {
+            // Only the slice count is over: drop the offscreen slice farthest
+            // from the viewport.
+            let mut victim: Option<(i64, usize, usize)> = None;
+            for (i, s) in slices.iter().enumerate() {
+                let distance = slice_distance(*s, scroll, h);
+                if distance == 0 {
+                    continue;
+                }
+                let key = (distance, s.rows, i);
+                if victim.map_or(true, |best| key > best) {
+                    victim = Some(key);
+                }
+            }
+            let Some((_, _, index)) = victim else {
+                return None;
+            };
+            slices.remove(index);
+        }
+    }
+}
+
+/// Add the parts of an uploaded contiguous frame range to the fixed and
+/// moving layers.
+fn add_upload_slices(
+    out: &mut Vec<Slice>,
+    upload: Band,
+    lo: i64,
+    hi: i64,
+    scroll: Scroll,
+    h: i64,
+) {
+    let top = scroll.top_rows as i64;
+    let moving_hi = h - scroll.bottom_rows as i64;
+    let mut push = |layer_lo: i64, layer_hi: i64, fixed: bool| {
+        let start = lo.max(layer_lo);
+        let end = hi.min(layer_hi);
+        if end > start {
+            out.push(Slice {
+                slot: upload.slot,
+                y: start,
+                source: (start - lo) as usize,
+                rows: (end - start) as usize,
+                height: upload.height,
+                fixed,
+            });
+        }
+    };
+    push(0, top, true);
+    push(top, moving_hi, false);
+    push(moving_hi, h, true);
 }
 
 pub struct Plan {
@@ -405,6 +560,55 @@ impl Plan {
         true
     }
 
+    /// Whether `preview` with the same arguments would succeed, without
+    /// changing the plan. Only unit tests need this query; the controller
+    /// applies previews directly.
+    #[cfg(test)]
+    fn can_preview(
+        &self,
+        base_frame_id: u64,
+        scroll_rows: i64,
+        top_rows: usize,
+        bottom_rows: usize,
+    ) -> bool {
+        self.preview_bands_for(base_frame_id, scroll_rows, top_rows, bottom_rows)
+            .is_some()
+    }
+
+    fn preview_bands_for(
+        &self,
+        base_frame_id: u64,
+        scroll_rows: i64,
+        top_rows: usize,
+        bottom_rows: usize,
+    ) -> Option<Vec<Band>> {
+        if base_frame_id == 0
+            || base_frame_id != self.frame_id
+            || self.frame == 0
+            || self.invalid
+            || self.upload_pending
+            || scroll_rows == 0
+            || top_rows != self.scroll.top_rows
+            || bottom_rows != self.scroll.bottom_rows
+        {
+            return None;
+        }
+        let h = self.size[1];
+        if h == 0 || top_rows.saturating_add(bottom_rows) >= h {
+            return None;
+        }
+        let moving = h - top_rows - bottom_rows;
+        if scroll_rows.unsigned_abs() > moving as u64 {
+            return None;
+        }
+        let bands = self.preview_bands(scroll_rows)?;
+        if bands.is_empty() {
+            None
+        } else {
+            Some(bands)
+        }
+    }
+
     /// Composite an engine-authoritative scroll offset on top of the retained
     /// GPU textures without reading shared memory. Only whole-viewport coverage
     /// from already uploaded texture rows is accepted; otherwise the preview is
@@ -417,29 +621,9 @@ impl Plan {
         top_rows: usize,
         bottom_rows: usize,
     ) -> bool {
-        if base_frame_id == 0
-            || base_frame_id != self.frame_id
-            || self.frame == 0
-            || self.invalid
-            || self.upload_pending
-            || scroll_rows == 0
-            || top_rows != self.scroll.top_rows
-            || bottom_rows != self.scroll.bottom_rows
-        {
-            self.cancel_preview();
-            return false;
-        }
-        let h = self.size[1];
-        if h == 0 || top_rows.saturating_add(bottom_rows) >= h {
-            self.cancel_preview();
-            return false;
-        }
-        let moving = h - top_rows - bottom_rows;
-        if scroll_rows.unsigned_abs() > moving as u64 {
-            self.cancel_preview();
-            return false;
-        }
-        let Some(bands) = self.preview_bands(scroll_rows) else {
+        let Some(bands) =
+            self.preview_bands_for(base_frame_id, scroll_rows, top_rows, bottom_rows)
+        else {
             self.cancel_preview();
             return false;
         };
@@ -624,6 +808,165 @@ impl Plan {
         release
     }
 
+    /// Whether assigning `upload` and drawing `slices` stays within the
+    /// two-frame texture budget after releasing every stale slot the UI may
+    /// explicitly clear.
+    fn budget_fits(&self, slices: &[Slice], upload: Band, size: [usize; 2]) -> bool {
+        let budget = size[0]
+            .saturating_mul(size[1])
+            .saturating_mul(4)
+            .saturating_mul(TEXTURE_FRAMES);
+        let new_bytes = size[0].saturating_mul(upload.rows).saturating_mul(4);
+        let old_bytes = if upload.rows > 0 {
+            self.slot_bytes[upload.slot as usize]
+        } else {
+            0
+        };
+        let mut total = self
+            .slot_bytes
+            .iter()
+            .fold(0usize, |total, &bytes| total.saturating_add(bytes));
+        if upload.rows > 0 {
+            total = total.saturating_sub(old_bytes).saturating_add(new_bytes);
+        }
+        if total <= budget {
+            return true;
+        }
+        let active = slots(slices);
+        let mut releasable = 0usize;
+        for slot in 1..PATCHES.end {
+            if slot != 1 && slot < PATCHES.start {
+                continue;
+            }
+            if active & (1u64 << slot) != 0 {
+                continue;
+            }
+            if upload.rows > 0 && slot == upload.slot {
+                continue;
+            }
+            releasable = releasable.saturating_add(self.slot_bytes[slot as usize]);
+        }
+        total.saturating_sub(releasable) <= budget
+    }
+
+    /// Build and validate a candidate slice list: `working` already excludes
+    /// the uploaded frame range `[lo, hi)`, which is filled from `slot`.
+    fn patched_candidate(
+        &self,
+        working: &[Slice],
+        lo: i64,
+        hi: i64,
+        slot: u32,
+        scroll: Scroll,
+        size: [usize; 2],
+    ) -> Option<(Vec<Slice>, Band)> {
+        let rows = (hi - lo) as usize;
+        if rows == 0 {
+            return None;
+        }
+        let upload = Band {
+            slot,
+            y: lo as usize,
+            rows,
+            source: 0,
+            height: rows,
+        };
+        let mut next = working.to_vec();
+        add_upload_slices(&mut next, upload, lo, hi, scroll, size[1] as i64);
+        let next = merge_slices(next);
+        if !slices_consistent(&next) {
+            return None;
+        }
+        let fitted = fit_slices(next, scroll, size[1])?;
+        if fitted.len() > MAX_SLICES
+            || resident_rows(&fitted) > size[1].saturating_mul(TEXTURE_FRAMES)
+        {
+            return None;
+        }
+        let bands = export_bands(&fitted, scroll, size[1])?;
+        if bands.is_empty() {
+            return None;
+        }
+        if !self.budget_fits(&fitted, upload, size) {
+            return None;
+        }
+        Some((fitted, upload))
+    }
+
+    /// Visible bands a candidate would produce, ignoring the draw budget so
+    /// the caller can decide which adjacent band to fold into the upload.
+    fn probe_bands(
+        &self,
+        working: &[Slice],
+        lo: i64,
+        hi: i64,
+        slot: u32,
+        scroll: Scroll,
+        size: [usize; 2],
+    ) -> Option<Vec<Band>> {
+        let rows = (hi - lo) as usize;
+        if rows == 0 {
+            return None;
+        }
+        let upload = Band {
+            slot,
+            y: lo as usize,
+            rows,
+            source: 0,
+            height: rows,
+        };
+        let mut next = working.to_vec();
+        add_upload_slices(&mut next, upload, lo, hi, scroll, size[1] as i64);
+        let next = merge_slices(next);
+        collect_bands(&next, scroll, size[1])
+    }
+
+    /// Pick the next adjacent visible band to fold into the upload range.
+    /// Returns `None` when the range already spans the viewport.
+    fn expand_upload(
+        &self,
+        working: &[Slice],
+        lo: i64,
+        hi: i64,
+        slot: u32,
+        scroll: Scroll,
+    ) -> Option<(i64, i64)> {
+        let h = self.size[1] as i64;
+        let bands = self.probe_bands(working, lo, hi, slot, scroll, self.size)?;
+        let before = bands
+            .iter()
+            .copied()
+            .rev()
+            .find(|b| b.y as i64 + b.rows as i64 == lo);
+        let after = bands.iter().copied().find(|b| b.y as i64 == hi);
+        let stationary = |b: Band| -> bool {
+            let y = b.y as i64;
+            let end = y + b.rows as i64;
+            let top = scroll.top_rows as i64;
+            let bottom = scroll.bottom_rows as i64;
+            (top > 0 && end <= top) || (bottom > 0 && y >= h - bottom)
+        };
+        let pick = match (before, after) {
+            (Some(b), Some(a)) => {
+                let key_b = (stationary(b), b.rows);
+                let key_a = (stationary(a), a.rows);
+                if key_b <= key_a {
+                    (true, b)
+                } else {
+                    (false, a)
+                }
+            }
+            (Some(b), None) => (true, b),
+            (None, Some(a)) => (false, a),
+            (None, None) => return None,
+        };
+        if pick.0 {
+            Some((pick.1.y as i64, hi))
+        } else {
+            Some((lo, (pick.1.y + pick.1.rows) as i64))
+        }
+    }
+
     fn patch(&mut self, [first, count, shift]: [i64; 3], scroll: Scroll) -> bool {
         let h = self.size[1] as i64;
         if h <= 0 {
@@ -664,61 +1007,93 @@ impl Plan {
                 return false;
             }
         }
-        let mut next = Vec::with_capacity(self.slices.len() + 3);
-        for s in &self.slices {
-            // Stationary rows stay put; moving rows translate, including rows
-            // currently retained outside the viewport or under stationary
-            // overlays.
-            let moved = if s.fixed {
-                *s
-            } else {
-                Slice {
-                    y: s.y - shift,
-                    ..*s
+        let width = self.size[0];
+        let height = self.size[1];
+        let translated: Vec<Slice> = self
+            .slices
+            .iter()
+            .map(|s| {
+                // Stationary rows stay put; moving rows translate, including
+                // rows currently retained outside the viewport or under
+                // stationary overlays.
+                if s.fixed {
+                    *s
+                } else {
+                    Slice {
+                        y: s.y - shift,
+                        ..*s
+                    }
                 }
-            };
-            clip_out(&mut next, moved, first, first + count);
-        }
-        let used = slots(&next);
-        let Some(slot) = self.free_patch_slot(used, self.size[0], count as usize) else {
-            return false;
-        };
-        let upload = Band {
-            slot,
-            y: first as usize,
-            rows: count as usize,
-            source: 0,
-            height: count as usize,
-        };
-        // Replace the painted interval in both layers where it overlaps them.
-        let mut add_upload = |lo: i64, hi: i64, fixed: bool| {
-            let start = first.max(lo);
-            let end = (first + count).min(hi);
-            if end > start {
-                next.push(Slice {
-                    slot,
-                    y: start,
-                    source: (start - first) as usize,
-                    rows: (end - start) as usize,
-                    height: count as usize,
-                    fixed,
-                });
+            })
+            .collect();
+
+        // The damaged strip is always taken from the authoritative upload.
+        // Retained rows are trusted only after the validated scroll shift,
+        // never as a substitute for rows the engine marked as newly painted:
+        // reused rows could be stale bytes and the compositor cannot compare
+        // pixels here.
+        //
+        // Start with the exposed strip. If it would exceed the band, slice or
+        // two-frame limits, grow the upload into adjacent visible bands so the
+        // result stays bounded while retaining offscreen overscan.
+        let mut lo = first;
+        let mut hi = first + count;
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > MAX_SLICES * 2 + 8 {
+                return false;
             }
-        };
-        add_upload(0, top, true);
-        add_upload(top, moving_hi, false);
-        add_upload(moving_hi, h, true);
-        let next = merge_slices(next);
-        if next.len() > MAX_SLICES
-            || resident_rows(&next) > 2 * h as usize
-            || !slices_consistent(&next)
-            || export_bands(&next, scroll, h as usize).is_none()
-        {
-            return false;
+            let mut working = Vec::with_capacity(translated.len());
+            for s in &translated {
+                clip_out(&mut working, *s, lo, hi);
+            }
+            let rows = (hi - lo) as usize;
+            let mut slot = self.free_patch_slot(slots(&working), width, rows);
+            if slot.is_none() {
+                // Recycle slots held only by offscreen overscan before growing
+                // the upload.
+                working.retain(|s| slice_visible(*s, scroll, height));
+                slot = self.free_patch_slot(slots(&working), width, rows);
+            }
+            let Some(slot) = slot else {
+                if lo == 0 && hi == h {
+                    return false;
+                }
+                // No free slot yet: fold one adjacent visible band into the
+                // upload first. Slot 63 is never a page slot, so the probe
+                // cannot merge with an existing band.
+                let Some((next_lo, next_hi)) =
+                    self.expand_upload(&working, lo, hi, 63, scroll)
+                else {
+                    lo = 0;
+                    hi = h;
+                    continue;
+                };
+                lo = next_lo;
+                hi = next_hi;
+                continue;
+            };
+            if let Some((next, upload)) =
+                self.patched_candidate(&working, lo, hi, slot, scroll, self.size)
+            {
+                self.slices = next;
+                self.upload = upload;
+                return true;
+            }
+            if lo == 0 && hi == h {
+                return false;
+            }
+            let Some((next_lo, next_hi)) =
+                self.expand_upload(&working, lo, hi, slot, scroll)
+            else {
+                lo = 0;
+                hi = h;
+                continue;
+            };
+            lo = next_lo;
+            hi = next_hi;
         }
-        self.slices = next;
-        self.upload = upload;
-        true
     }
 }
 
@@ -1029,6 +1404,25 @@ mod tests {
             }
             out
         }
+
+        fn assert_limits(&self) {
+            let [w, h] = self.plan.size;
+            assert!(!self.plan.bands.is_empty());
+            assert!(self.plan.bands.len() <= MAX_BANDS);
+            assert!(self.plan.slices.len() <= MAX_SLICES);
+            assert!(resident_rows(&self.plan.slices) <= h * TEXTURE_FRAMES);
+            let bytes: usize = self.plan.slot_bytes.iter().sum();
+            assert!(bytes <= w * h * 4 * TEXTURE_FRAMES);
+            let total: usize = self.textures.iter().map(Vec::len).sum();
+            assert!(total <= h * TEXTURE_FRAMES);
+            assert_eq!(self.plan.release & slots(&self.plan.slices), 0);
+            assert_eq!(
+                self.plan.release & (1u64 << self.plan.upload.slot),
+                0
+            );
+            assert!(self.plan.upload.rows > 0 && self.plan.upload.rows <= h);
+            assert!(self.plan.upload.y + self.plan.upload.rows <= h);
+        }
     }
 
     #[test]
@@ -1275,5 +1669,341 @@ mod tests {
         assert_eq!((p >> 19) & 8191, 4096);
         assert_eq!((p >> 32) & 8191, 1234);
         assert_eq!((p >> 45) & 8191, 4096);
+    }
+
+    #[test]
+    fn can_preview_matches_preview_without_mutating() {
+        let mut m = Model::new();
+        let f0 = plain_frame(0);
+        m.frame(1, 1, &f0, None, Scroll::default());
+        m.plan.uploaded();
+        assert!(!m.plan.can_preview(1, 8, 0, 0));
+        assert!(!m.plan.can_preview(1, -8, 0, 0));
+        let f8 = plain_frame(8);
+        m.frame(2, 2, &f8, Some([52, 8, 8]), Scroll::default());
+        m.plan.uploaded();
+        let bands = m.plan.bands.clone();
+        let revision = m.plan.revision;
+        assert!(m.plan.can_preview(2, -8, 0, 0));
+        assert_eq!(m.plan.bands, bands);
+        assert_eq!(m.plan.revision, revision);
+        assert!(!m.plan.previewing());
+        assert!(!m.plan.can_preview(2, -9, 0, 0));
+        assert!(!m.plan.can_preview(2, -8, 1, 0));
+        assert!(!m.plan.can_preview(1, -8, 0, 0));
+        assert!(!m.plan.can_preview(2, 0, 0, 0));
+        assert!(m.plan.preview(2, -8, 0, 0));
+        assert_eq!(m.rendered(), f0);
+        assert!(!m.plan.can_preview(2, -9, 0, 0));
+    }
+
+    #[test]
+    fn authoritative_reverse_scroll_still_uses_the_fresh_upload_strip() {
+        let mut m = Model::new();
+        m.frame(1, 1, &plain_frame(0), None, Scroll::default());
+        m.plan.uploaded();
+        m.frame(2, 2, &plain_frame(8), Some([52, 8, 8]), Scroll::default());
+        m.plan.uploaded();
+        // Rows 0..5 happen to still be resident in the original texture, but
+        // the authoritative frame may repaint them. Without pixel-level byte
+        // certainty the compositor must read the uploaded strip, never reuse
+        // the older texture rows.
+        let mut image = plain_frame(3);
+        for row in 0..5 {
+            image[row] = 777_000 + row as i64;
+        }
+        m.frame(3, 3, &image, Some([0, 5, -5]), Scroll::default());
+        assert_eq!(m.plan.upload.y, 0);
+        assert_eq!(m.plan.upload.rows, 5);
+        assert!(m.plan.upload_pending());
+        assert_eq!(m.rendered(), image);
+    }
+
+    #[test]
+    fn long_forward_and_reverse_scrolls_keep_a_rolling_overscan_window() {
+        let mut m = Model::new();
+        let step = 8i64;
+        let mut scroll = 0i64;
+        let mut frame = 1u64;
+        m.frame(1, 1, &plain_frame(0), None, Scroll::default());
+        m.plan.uploaded();
+        for _ in 0..24 {
+            let next = scroll + step;
+            frame += 1;
+            m.frame(
+                frame,
+                frame,
+                &plain_frame(next),
+                Some([H as i64 - step, step, step]),
+                Scroll::default(),
+            );
+            m.plan.uploaded();
+            scroll = next;
+            assert_eq!(m.plan.upload.rows, step as usize, "forward frame {frame}");
+            assert_eq!(m.rendered(), plain_frame(scroll), "forward pixels {frame}");
+            assert!(m.plan.bands.len() <= MAX_BANDS);
+            let total: usize = m.textures.iter().map(Vec::len).sum();
+            assert!(total <= H * TEXTURE_FRAMES, "two-frame cap: {total}");
+        }
+        // Rolling history above the viewport allows a reverse preview of 40
+        // rows without any new upload.
+        assert!(m.plan.can_preview(frame, -40, 0, 0));
+        assert!(m.plan.preview(frame, -40, 0, 0));
+        assert_eq!(m.rendered(), plain_frame(scroll - 40));
+        // Authoritative reverse scrolls keep rolling the window instead of
+        // rebuilding the full frame.
+        for _ in 0..24 {
+            let next = scroll - step;
+            frame += 1;
+            m.frame(
+                frame,
+                frame,
+                &plain_frame(next),
+                Some([0, step, -step]),
+                Scroll::default(),
+            );
+            m.plan.uploaded();
+            scroll = next;
+            assert_eq!(m.plan.upload.rows, step as usize, "reverse frame {frame}");
+            assert_eq!(m.rendered(), plain_frame(scroll), "reverse pixels {frame}");
+            assert!(m.plan.bands.len() <= MAX_BANDS);
+            let total: usize = m.textures.iter().map(Vec::len).sum();
+            assert!(total <= H * TEXTURE_FRAMES, "two-frame cap: {total}");
+        }
+        assert_eq!(scroll, 0);
+        assert_eq!(m.rendered(), plain_frame(0));
+        // Reversing rolled overscan to the other side of the viewport too.
+        assert!(m.plan.can_preview(frame, 40, 0, 0));
+        assert!(m.plan.preview(frame, 40, 0, 0));
+        assert_eq!(m.rendered(), plain_frame(40));
+    }
+
+    #[test]
+    fn many_one_row_scrolls_compact_bands_instead_of_rebuilding() {
+        let mut m = Model::new();
+        m.frame(1, 1, &plain_frame(0), None, Scroll::default());
+        m.plan.uploaded();
+        let mut frame = 1u64;
+        let mut max_upload = 1usize;
+        for step in 1..=160u64 {
+            frame += 1;
+            let scroll = step as i64;
+            m.frame(
+                frame,
+                frame,
+                &plain_frame(scroll),
+                Some([H as i64 - 1, 1, 1]),
+                Scroll::default(),
+            );
+            m.plan.uploaded();
+            max_upload = max_upload.max(m.plan.upload.rows);
+            assert!(
+                m.plan.upload.rows > 0 && m.plan.upload.rows < H,
+                "partial upload at step {step}: {}",
+                m.plan.upload.rows
+            );
+            assert!(
+                m.plan.bands.len() <= MAX_BANDS,
+                "band cap at step {step}: {}",
+                m.plan.bands.len()
+            );
+            assert_eq!(m.rendered(), plain_frame(scroll), "pixels at step {step}");
+            let total: usize = m.textures.iter().map(Vec::len).sum();
+            assert!(total <= H * TEXTURE_FRAMES, "two-frame cap: {total}");
+            assert!(m.plan.slices.len() <= MAX_SLICES);
+        }
+        assert!(max_upload > 1, "compaction should coalesce bands");
+    }
+
+    #[test]
+    fn stationary_bands_survive_long_forward_and_reverse_scrolling() {
+        let scroll = Scroll {
+            top_rows: TOP,
+            bottom_rows: BOTTOM,
+        };
+        let base = expected_frame(0);
+        let mut m = Model::new();
+        m.frame(1, 1, &base, None, scroll);
+        m.plan.uploaded();
+        let mut frame = 1u64;
+        let mut y = 0i64;
+        for _ in 0..24 {
+            frame += 1;
+            y += 8;
+            m.frame(frame, frame, &expected_frame(y), Some([46, 8, 8]), scroll);
+            m.plan.uploaded();
+            let rendered = m.rendered();
+            assert_eq!(rendered, expected_frame(y));
+            assert_eq!(&rendered[..TOP], &base[..TOP]);
+            assert_eq!(&rendered[H - BOTTOM..], &base[H - BOTTOM..]);
+            assert!(m.plan.upload.rows < H);
+            assert!(m.plan.bands.len() <= MAX_BANDS);
+            let total: usize = m.textures.iter().map(Vec::len).sum();
+            assert!(total <= H * TEXTURE_FRAMES, "two-frame cap: {total}");
+        }
+        for _ in 0..24 {
+            frame += 1;
+            y -= 8;
+            m.frame(
+                frame,
+                frame,
+                &expected_frame(y),
+                Some([TOP as i64, 8, -8]),
+                scroll,
+            );
+            m.plan.uploaded();
+            let rendered = m.rendered();
+            assert_eq!(rendered, expected_frame(y));
+            assert_eq!(&rendered[..TOP], &base[..TOP]);
+            assert_eq!(&rendered[H - BOTTOM..], &base[H - BOTTOM..]);
+            assert!(m.plan.upload.rows < H);
+            assert!(m.plan.bands.len() <= MAX_BANDS);
+            let total: usize = m.textures.iter().map(Vec::len).sum();
+            assert!(total <= H * TEXTURE_FRAMES, "two-frame cap: {total}");
+        }
+        assert_eq!(y, 0);
+        assert_eq!(m.rendered(), base);
+    }
+
+    #[test]
+    fn worst_case_mixed_scrolls_keep_pixels_and_limits() {
+        let h = H;
+        let top = TOP;
+        let bottom = BOTTOM;
+        let moving = h - top - bottom;
+        let moving_hi = h - bottom;
+        let mut page: Vec<i64> = (0..800).map(|i| 10_000 + i as i64).collect();
+        let frame_image = |page: &[i64], scroll: usize| -> Vec<i64> {
+            (0..h)
+                .map(|y| {
+                    if y < top {
+                        100_000 + y as i64
+                    } else if y >= moving_hi {
+                        200_000 + y as i64
+                    } else {
+                        page[scroll + (y - top)]
+                    }
+                })
+                .collect()
+        };
+        let scroll_meta = Scroll {
+            top_rows: top,
+            bottom_rows: bottom,
+        };
+        let mut m = Model::new();
+        let mut scroll = 0usize;
+        let mut frame = 1u64;
+        let base = frame_image(&page, scroll);
+        m.frame(1, 1, &base, None, scroll_meta);
+        m.plan.uploaded();
+        m.assert_limits();
+        let pattern = [
+            8i64, -3, 12, -8, 1, -1, 5, -5, 0, 20, -12, 2, -2, 7, -7, 0,
+        ];
+        for turn in 0..240usize {
+            let mut delta = pattern[turn % pattern.len()];
+            if delta == 0 {
+                // A stationary-eligible frame may still repaint one moving row.
+                frame += 1;
+                let y = top + ((turn * 7) % moving);
+                let page_row = scroll + (y - top);
+                page[page_row] = 500_000 + frame as i64;
+                let image = frame_image(&page, scroll);
+                m.frame(frame, frame, &image, Some([y as i64, 1, 0]), scroll_meta);
+                m.plan.uploaded();
+                assert_eq!(m.rendered(), image, "edit pixels at turn {turn}");
+                m.assert_limits();
+            } else {
+                let max_scroll = page.len() - h;
+                let target = scroll as i64 + delta;
+                if !(0..=max_scroll as i64).contains(&target) {
+                    delta = -delta;
+                }
+                let target = scroll as i64 + delta;
+                if !(0..=max_scroll as i64).contains(&target) {
+                    continue;
+                }
+                let next = target as usize;
+                frame += 1;
+                let (first, count) = if delta > 0 {
+                    (moving_hi as i64 - delta, delta)
+                } else {
+                    (top as i64, -delta)
+                };
+                let image = frame_image(&page, next);
+                m.frame(
+                    frame,
+                    frame,
+                    &image,
+                    Some([first, count, delta]),
+                    scroll_meta,
+                );
+                m.plan.uploaded();
+                scroll = next;
+                assert_eq!(m.rendered(), image, "scroll pixels at turn {turn}");
+                m.assert_limits();
+            }
+
+            if turn % 11 == 3 {
+                let max_scroll = (page.len() - h) as i64;
+                for offset in [-20i64, -8, -4, -1, 1, 4, 8, 20] {
+                    let target = scroll as i64 + offset;
+                    if !(0..=max_scroll).contains(&target) {
+                        continue;
+                    }
+                    if m.plan.can_preview(frame, offset, top, bottom) {
+                        assert!(m.plan.preview(frame, offset, top, bottom));
+                        let expected = frame_image(&page, target as usize);
+                        assert_eq!(
+                            m.rendered(),
+                            expected,
+                            "preview {offset} pixels at turn {turn}"
+                        );
+                        m.plan.cancel_preview();
+                    } else {
+                        assert!(!m.plan.preview(frame, offset, top, bottom));
+                    }
+                }
+            }
+            if turn % 80 == 79 {
+                m.plan.invalidate();
+            }
+        }
+    }
+
+    #[test]
+    fn max_dimension_rows_fit_pack_and_budget() {
+        let h = 4096usize;
+        let frame_image = |scroll: i64| -> Vec<i64> {
+            (0..h).map(|y| 1_000_000 + scroll + y as i64).collect()
+        };
+        let mut m = Model::new();
+        let f0 = frame_image(0);
+        m.frame(1, 1, &f0, None, Scroll::default());
+        m.plan.uploaded();
+        m.assert_limits();
+        let f8 = frame_image(8);
+        m.frame(
+            2,
+            2,
+            &f8,
+            Some([h as i64 - 8, 8, 8]),
+            Scroll::default(),
+        );
+        m.plan.uploaded();
+        m.assert_limits();
+        assert_eq!(m.rendered(), f8);
+        assert!(m.plan.can_preview(2, -8, 0, 0));
+        assert!(m.plan.preview(2, -8, 0, 0));
+        assert_eq!(m.rendered(), f0);
+        for b in &m.plan.bands {
+            assert!(b.y < 8192 && b.rows <= 4096);
+            assert!(b.source < 8192 && b.height <= 4096);
+        }
+        let f4 = frame_image(4);
+        m.frame(3, 3, &f4, Some([0, 4, -4]), Scroll::default());
+        m.plan.uploaded();
+        m.assert_limits();
+        assert_eq!(m.rendered(), f4);
     }
 }

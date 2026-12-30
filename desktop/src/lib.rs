@@ -5,10 +5,13 @@ mod compositor;
 mod devtools;
 mod engine;
 mod icons;
+mod presentation;
+mod refresh;
 mod scrollbars;
 mod surface;
 
 use browser::{destination, home, Browser};
+use presentation::Presentation;
 use serde_json::json;
 use std::{cell::RefCell, fs::File, io::Write};
 
@@ -22,6 +25,7 @@ struct Controller {
     plan: compositor::Plan,
     bars: scrollbars::Scrollbars,
     background: u32,
+    presentation: Presentation,
     trace: Option<File>,
 }
 
@@ -76,6 +80,7 @@ pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
             plan: compositor::Plan::default(),
             bars: scrollbars::Scrollbars::new(metrics.2),
             background: 0xffffff,
+            presentation: Presentation::default(),
             trace: std::env::var_os("BLOOD_DESKTOP_TRACE_FRAMES")
                 .and_then(|path| File::create_new(path).ok()),
         })
@@ -96,6 +101,18 @@ pub extern "C" fn shell_dock(parent_hwnd: u64, x: u64, y: u64, w: u64, h: u64) {
     HOST.with(|host| {
         let mut slot = host.borrow_mut();
         let Some(c) = slot.as_mut() else { return };
+        // `parent_hwnd` is Controller.hwnd(), the real Blood UI frame window
+        // (not the embedded DevTools child). Re-read the monitor rate each UI
+        // turn so moving to another monitor or a display-mode change is
+        // noticed; Presentation reports only genuine changes.
+        if let Some(rate) = c
+            .presentation
+            .observe(parent_hwnd as isize, crate::refresh::monitor_millihz)
+        {
+            if c.browser.set_refresh_millihz(rate) {
+                c.dirty = true;
+            }
+        }
         c.tools.dock(&c.browser, parent_hwnd, [x, y, w, h]);
     });
 }
@@ -109,6 +126,10 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
             [w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize],
             dpi as u32,
         );
+        // Drain in event order with no artificial presentation delay: an
+        // immediately available certified preview is applied below when no
+        // newer authoritative frame is queued, while a queued frame is
+        // processed right away and supersedes any preview.
         let events = c.browser.drain();
         if c.browser.closed {
             return 2;
@@ -199,6 +220,8 @@ pub extern "C" fn shell_value(key: u64) -> u64 {
             27 => c.plan.revision,
             28 => u64::from(c.plan.upload_pending()),
             29 => u64::from(c.plan.previewing()),
+            // Controller.value(30): current display refresh rate in millihertz.
+            presentation::REFRESH_VALUE_KEY => c.presentation.refresh_millihz() as u64,
             10000.. => b
                 .tabs
                 .get((key - 10000) as usize)
