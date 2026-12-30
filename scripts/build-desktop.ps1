@@ -35,8 +35,18 @@ try {
     Copy-Item "$BloodHome\THIRD-PARTY-NOTICES.md" "$target\Blood-THIRD-PARTY-NOTICES.md" -Force
     Copy-Item "$BloodHome\UNICODE-LICENSE.txt" "$target\Blood-UNICODE-LICENSE.txt" -Force
     $notices = [Text.StringBuilder]::new()
-    python "$PSScriptRoot\devtools.py" --build "$target\DevTools"
-    if ($LASTEXITCODE) { throw 'DevTools build failed' }
+    $devtools = Join-Path $target 'DevTools'
+    if ($output -eq (Join-Path $root 'out')) {
+        python "$PSScriptRoot\devtools.py" --build $devtools
+        if ($LASTEXITCODE) { throw 'DevTools build failed' }
+    } else {
+        # devtools.py only packages into the default release folder or its isolated test folder.
+        $isolated = Join-Path $root 'out\devtools-test\DevTools'
+        python "$PSScriptRoot\devtools.py" --build $isolated
+        if ($LASTEXITCODE) { throw 'DevTools build failed' }
+        New-Item $devtools -ItemType Directory -Force | Out-Null
+        Copy-Item -Path (Join-Path $isolated '*') -Destination $devtools -Recurse -Force
+    }
     [void]$notices.AppendLine('Chrome DevTools frontend and Microsoft WebView2 SDK: see DevTools\ for DevTools-LICENSE, DevTools-THIRD-PARTY.txt, WebView2-LICENSE.txt and WebView2-NOTICE.txt.')
     [void]$notices.AppendLine([IO.File]::ReadAllText("$root\desktop\Spicy-Red-LICENSE.txt"))
     [void]$notices.AppendLine("Chromium 159.0.8154.113 - Windows frame and vector icons")
