@@ -239,18 +239,18 @@ index 3ad3054..2527534 100644
 +        let want_lo = std.num.max(t - over, floor)
 +        if want_lo >= t { c.casts[i].prefetch = false; return false }
 +        let hi = t
-+        let picked = 0
++        let picked = false
 +        while hi > want_lo {
 +            let cand = std.num.max(want_lo, hi - chunk)
 +            if !c.casts[i].retained.covers(scene, width, height, scale, clip_x, cand, (hi - cand).to_u32()) {
 +                start = cand
 +                count = (hi - cand).to_u32()
-+                picked = 1
++                picked = true
 +                break
 +            }
 +            hi = cand
 +        }
-+        if picked == 0 { c.casts[i].prefetch = false; return false }
++        if !picked { c.casts[i].prefetch = false; return false }
 +    }
 +    if count == 0 { c.casts[i].prefetch = false; return false }
 +    let rect = base.Rect { x: clip_x, y: start.to_f32() / scale, w: clip_w, h: count.to_f32() / scale }
