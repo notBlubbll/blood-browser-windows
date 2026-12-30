@@ -16,6 +16,11 @@ use crate::surface::Scroll;
 const PATCHES: std::ops::Range<u32> = 28..60;
 const MAX_BANDS: usize = 32;
 const MAX_SLICES: usize = 64;
+// Live page slices plus stale slots retained for reuse stay within two RGBA8
+// frames. The pinned D3D12 backend already waits for the GPU and frees the
+// previous texture when a slot is overwritten, so released slots are retained
+// instead of triggering a synchronous clear on every frame.
+const TEXTURE_FRAMES: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Band {
@@ -66,10 +71,6 @@ impl Slice {
         self.y + self.rows as i64
     }
 
-    fn contains(self, row: i64) -> bool {
-        self.y <= row && row < self.end()
-    }
-
     fn texture_row(self, row: i64) -> usize {
         self.source + (row - self.y) as usize
     }
@@ -110,6 +111,27 @@ fn merge_slices(mut slices: Vec<Slice>) -> Vec<Slice> {
             }
         }
         out.push(s);
+    }
+    out
+}
+
+fn merge_bands(bands: Vec<Band>) -> Vec<Band> {
+    let mut out: Vec<Band> = Vec::with_capacity(bands.len());
+    for b in bands {
+        if b.rows == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.slot == b.slot
+                && last.height == b.height
+                && last.y + last.rows == b.y
+                && last.source + last.rows == b.source
+            {
+                last.rows += b.rows;
+                continue;
+            }
+        }
+        out.push(b);
     }
     out
 }
@@ -212,6 +234,7 @@ fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>>
         }
     }
     bands.sort_by_key(|b| (b.y, b.slot, b.source));
+    let mut bands = merge_bands(bands);
     let mut cursor = 0usize;
     for b in &bands {
         if b.y != cursor || b.rows == 0 {
@@ -247,12 +270,14 @@ fn export_bands(slices: &[Slice], scroll: Scroll, h: usize) -> Option<Vec<Band>>
     Some(bands)
 }
 
-#[derive(Default)]
 pub struct Plan {
     /// Visible bands to submit to the Blood UI (authoritative or preview).
     pub bands: Vec<Band>,
     /// The texture rows the Blood UI must read from shared memory, if any.
     pub upload: Band,
+    /// Slots that must be explicitly cleared to keep retained page textures
+    /// within the two-frame byte budget. Slots not listed here stay allocated
+    /// and are reused by later uploads.
     pub release: u64,
     /// Increments whenever the UI must resample bands (frame or preview).
     pub revision: u64,
@@ -267,6 +292,35 @@ pub struct Plan {
     slices: Vec<Slice>,
     /// Authoritative visible bands, restored when a preview is cancelled.
     base: Vec<Band>,
+    /// GPU texture bytes currently held by each external page slot,
+    /// including invisible slots retained for reuse.
+    slot_bytes: [usize; 64],
+    /// Dimensions (width, rows) of each allocated external page texture.
+    /// A stale slot with matching dimensions can be overwritten in place
+    /// without reallocating the texture.
+    slot_dims: [(usize, usize); 64],
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            bands: Vec::new(),
+            upload: Band::default(),
+            release: 0,
+            revision: 0,
+            upload_pending: false,
+            previewing: false,
+            invalid: false,
+            size: [0, 0],
+            frame: 0,
+            frame_id: 0,
+            scroll: Scroll::default(),
+            slices: Vec::new(),
+            base: Vec::new(),
+            slot_bytes: [0; 64],
+            slot_dims: [(0, 0); 64],
+        }
+    }
 }
 
 impl Plan {
@@ -290,7 +344,6 @@ impl Plan {
         if self.frame == frame {
             return;
         }
-        let old = slots(&self.slices);
         // An unusable stationary layout falls back to an ordinary full frame.
         let scroll = if scroll.top_rows.saturating_add(scroll.bottom_rows) < size[1] {
             scroll
@@ -304,7 +357,7 @@ impl Plan {
         if !partial {
             self.rebuild(size, scroll);
         }
-        self.release = old & !slots(&self.slices);
+        self.release = self.commit_texture_budget(size);
         self.size = size;
         self.frame = frame;
         self.frame_id = frame_id;
@@ -318,9 +371,13 @@ impl Plan {
     }
 
     /// Cancel any preview and require the next frame to be a complete upload.
+    /// Physical page slots stay allocated across tab switches, so retained
+    /// slot accounting and any pending release mask are preserved.
     pub fn invalidate(&mut self) {
         self.invalid = true;
+        let release = self.release;
         self.cancel_preview();
+        self.release |= release;
     }
 
     /// The UI consumed `upload` from shared memory. Until then a preview must
@@ -382,87 +439,48 @@ impl Plan {
             self.cancel_preview();
             return false;
         }
-        let top = top_rows as i64;
-        let bottom = bottom_rows as i64;
-        let moving_hi = h as i64 - bottom;
-        let mut bands: Vec<Band> = Vec::new();
-        let mut run: Option<(usize, usize, u32, usize)> = None;
-        for y in 0..h {
-            let row = y as i64;
-            let fixed = row < top || row >= moving_hi;
-            let source_row = if fixed { row } else { row + scroll_rows };
-            let Some(slice) = self
-                .slices
-                .iter()
-                .copied()
-                .find(|s| s.fixed == fixed && s.contains(source_row))
-            else {
-                self.cancel_preview();
-                return false;
-            };
-            let texture_row = slice.texture_row(source_row);
-            if texture_row >= slice.height {
-                self.cancel_preview();
-                return false;
-            }
-            match run {
-                Some((source, height, slot, rows))
-                    if source + rows == texture_row && height == slice.height && slot == slice.slot =>
-                {
-                    run = Some((source, height, slot, rows + 1));
-                }
-                Some((source, height, slot, rows)) => {
-                    bands.push(Band {
-                        slot,
-                        y: y - rows,
-                        rows,
-                        source,
-                        height,
-                    });
-                    run = Some((texture_row, slice.height, slice.slot, 1));
-                }
-                None => run = Some((texture_row, slice.height, slice.slot, 1)),
-            }
-        }
-        if let Some((source, height, slot, rows)) = run {
-            bands.push(Band {
-                slot,
-                y: h - rows,
-                rows,
-                source,
-                height,
-            });
-        }
-        if bands.is_empty() || bands.len() > MAX_BANDS {
+        let Some(bands) = self.preview_bands(scroll_rows) else {
             self.cancel_preview();
             return false;
-        }
-        if bands.len() == 1 && !bands[0].is_full_page(h) {
-            let b = bands[0];
-            if b.rows < 2 {
-                self.cancel_preview();
-                return false;
-            }
-            let first = b.rows / 2;
-            bands = vec![
-                Band {
-                    rows: first,
-                    ..b
-                },
-                Band {
-                    y: b.y + first,
-                    rows: b.rows - first,
-                    source: b.source + first,
-                    ..b
-                },
-            ];
-        }
+        };
         self.bands = bands;
         self.previewing = true;
         self.upload_pending = false;
         self.release = 0;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Translate the retained slice intervals for a preview and export the
+    /// visible bands in one interval pass over the bounded slice list. Fixed
+    /// slices keep their rows; moving slices shift by `-scroll_rows`. Overlap,
+    /// gaps and texture offsets are rejected by `export_bands`.
+    fn preview_bands(&self, scroll_rows: i64) -> Option<Vec<Band>> {
+        let h = self.size[1];
+        if h == 0 {
+            return None;
+        }
+        let mut translated = Vec::with_capacity(self.slices.len());
+        for slice in &self.slices {
+            if slice.rows == 0 || slice.height == 0 {
+                return None;
+            }
+            if slice.source.checked_add(slice.rows)? > slice.height {
+                return None;
+            }
+            let y = if slice.fixed {
+                slice.y
+            } else {
+                slice.y.checked_sub(scroll_rows)?
+            };
+            translated.push(Slice { y, ..*slice });
+        }
+        let bands = export_bands(&translated, self.scroll, h)?;
+        if bands.is_empty() {
+            None
+        } else {
+            Some(bands)
+        }
     }
 
     fn rebuild(&mut self, size: [usize; 2], scroll: Scroll) {
@@ -525,6 +543,87 @@ impl Plan {
         self.slices = slices;
     }
 
+    /// Prefer a stale slot whose texture already has the requested width and
+    /// rows so an async backend can overwrite it in place without a texture
+    /// reallocation. Otherwise prefer the largest already-allocated stale slot
+    /// so overwriting frees its old texture instead of growing the retained
+    /// set. Otherwise take the first never-used patch slot.
+    fn free_patch_slot(&self, used: u64, width: usize, rows: usize) -> Option<u32> {
+        let mut reuse: Option<(u32, usize)> = None;
+        for slot in PATCHES.clone() {
+            if used & (1u64 << slot) != 0 {
+                continue;
+            }
+            let bytes = self.slot_bytes[slot as usize];
+            if bytes == 0 {
+                continue;
+            }
+            if self.slot_dims[slot as usize] == (width, rows) {
+                return Some(slot);
+            }
+            if reuse.map_or(true, |(_, best)| bytes > best) {
+                reuse = Some((slot, bytes));
+            }
+        }
+        if let Some((slot, _)) = reuse {
+            return Some(slot);
+        }
+        PATCHES.clone().find(|&slot| used & (1u64 << slot) == 0)
+    }
+
+    /// Record the new upload's texture bytes and return the mask of stale
+    /// slots that must be explicitly cleared so all page textures (live plus
+    /// retained) stay within `TEXTURE_FRAMES` frames of RGBA8 pixels. Slots
+    /// left out of the mask remain allocated and are reused by later uploads.
+    fn commit_texture_budget(&mut self, size: [usize; 2]) -> u64 {
+        let upload = self.upload;
+        if upload.rows > 0 {
+            self.slot_bytes[upload.slot as usize] = size[0]
+                .saturating_mul(upload.rows)
+                .saturating_mul(4);
+            self.slot_dims[upload.slot as usize] = (size[0], upload.rows);
+        }
+        let active = slots(&self.slices);
+        let budget = size[0]
+            .saturating_mul(size[1])
+            .saturating_mul(4)
+            .saturating_mul(TEXTURE_FRAMES);
+        let mut total = self
+            .slot_bytes
+            .iter()
+            .fold(0usize, |total, &bytes| total.saturating_add(bytes));
+        let mut release = 0u64;
+        while total > budget {
+            let mut victim: Option<(u32, usize)> = None;
+            for slot in 1..PATCHES.end {
+                if slot != 1 && slot < PATCHES.start {
+                    continue;
+                }
+                if active & (1u64 << slot) != 0 {
+                    continue;
+                }
+                if upload.rows > 0 && slot == upload.slot {
+                    continue;
+                }
+                let bytes = self.slot_bytes[slot as usize];
+                if bytes == 0 {
+                    continue;
+                }
+                if victim.map_or(true, |(_, best)| bytes > best) {
+                    victim = Some((slot, bytes));
+                }
+            }
+            let Some((slot, bytes)) = victim else {
+                break;
+            };
+            self.slot_bytes[slot as usize] = 0;
+            self.slot_dims[slot as usize] = (0, 0);
+            total = total.saturating_sub(bytes);
+            release |= 1u64 << slot;
+        }
+        release
+    }
+
     fn patch(&mut self, [first, count, shift]: [i64; 3], scroll: Scroll) -> bool {
         let h = self.size[1] as i64;
         if h <= 0 {
@@ -581,7 +680,7 @@ impl Plan {
             clip_out(&mut next, moved, first, first + count);
         }
         let used = slots(&next);
-        let Some(slot) = PATCHES.clone().find(|s| used & (1u64 << s) == 0) else {
+        let Some(slot) = self.free_patch_slot(used, self.size[0], count as usize) else {
             return false;
         };
         let upload = Band {
@@ -679,6 +778,180 @@ mod tests {
         }
         p.update(6, [80, 70], Some([0, 5, -5]));
         assert_eq!(p.upload.rows, 70);
+    }
+
+    #[test]
+    fn released_slots_are_retained_and_reused_within_the_two_frame_budget() {
+        let mut p = Plan::default();
+        // 10x20 RGBA8: two frames is 40 rows or 1600 bytes.
+        p.update(1, [10, 20], None);
+        assert_eq!(p.upload.slot, 1);
+        assert_eq!(p.release, 0);
+        p.update(2, [10, 20], Some([18, 2, 2]));
+        assert_eq!(p.upload.slot, 28);
+        assert_eq!(p.release, 0);
+        assert_eq!(p.slot_bytes[28], 10 * 2 * 4);
+        // A full frame makes slot 28 stale but retains it without a clear.
+        p.update(3, [10, 20], None);
+        assert_eq!(p.upload.slot, 1);
+        assert_eq!(p.release, 0);
+        assert_eq!(p.slot_bytes[28], 10 * 2 * 4);
+        // The next patch reuses the stale allocated slot instead of growing.
+        p.update(4, [10, 20], Some([18, 2, 2]));
+        assert_eq!(p.upload.slot, 28);
+        assert_eq!(p.release, 0);
+        let total: usize = p.slot_bytes.iter().sum();
+        assert_eq!(total, 10 * 20 * 4 + 10 * 2 * 4);
+        assert!(total <= 10 * 20 * 4 * TEXTURE_FRAMES);
+    }
+
+    #[test]
+    fn patch_prefers_a_stale_slot_with_matching_dimensions() {
+        let mut p = Plan::default();
+        p.update(1, [10, 20], None);
+        // Two live patch textures of different heights: 10x2 in slot 28 and
+        // 10x4 in slot 29.
+        p.update(2, [10, 20], Some([18, 2, 2]));
+        assert_eq!(p.upload.slot, 28);
+        p.update(3, [10, 20], Some([0, 4, 0]));
+        assert_eq!(p.upload.slot, 29);
+        assert_eq!(p.slot_bytes[28], 10 * 2 * 4);
+        assert_eq!(p.slot_bytes[29], 10 * 4 * 4);
+        // A full frame makes both patch slots stale and retains them.
+        p.update(4, [10, 20], None);
+        assert_eq!(p.release, 0);
+        assert_eq!(p.slot_dims[28], (10, 2));
+        assert_eq!(p.slot_dims[29], (10, 4));
+        // A 10x2 patch reuses the matching smaller slot instead of the
+        // larger 10x4 slot so the backend can overwrite it without realloc.
+        p.update(5, [10, 20], Some([18, 2, 2]));
+        assert_eq!(p.upload.slot, 28);
+        assert_eq!(p.upload.rows, 2);
+        assert_eq!(p.release, 0);
+        assert_eq!(
+            p.slot_bytes.iter().sum::<usize>(),
+            10 * 20 * 4 + 10 * 2 * 4 + 10 * 4 * 4
+        );
+        // After a width change neither stale slot matches; the larger stale
+        // slot is reused and its accounted bytes shrink to the new texture.
+        p.update(6, [12, 20], None);
+        assert_eq!(p.release, 0);
+        p.update(7, [12, 20], Some([18, 2, 2]));
+        assert_eq!(p.upload.slot, 29);
+        assert_eq!(p.slot_dims[29], (12, 2));
+        assert_eq!(p.release, 0);
+        let total: usize = p.slot_bytes.iter().sum();
+        assert_eq!(total, 12 * 20 * 4 + 10 * 2 * 4 + 12 * 2 * 4);
+        assert!(total <= 12 * 20 * 4 * TEXTURE_FRAMES);
+        // Shrinking the frame releases stale textures and clears their
+        // dimensions along with their accounted bytes.
+        p.update(8, [4, 2], None);
+        assert_eq!(p.release, (1u64 << 28) | (1u64 << 29));
+        assert_eq!(p.slot_bytes[28], 0);
+        assert_eq!(p.slot_bytes[29], 0);
+        assert_eq!(p.slot_dims[28], (0, 0));
+        assert_eq!(p.slot_dims[29], (0, 0));
+        assert_eq!(p.slot_bytes.iter().sum::<usize>(), 4 * 2 * 4);
+    }
+
+    #[test]
+    fn retained_slots_evict_explicitly_when_the_budget_shrinks() {
+        let mut p = Plan::default();
+        p.update(1, [10, 20], None);
+        p.update(2, [10, 20], Some([18, 2, 2]));
+        p.update(3, [10, 20], None);
+        // Slot 28 is stale and retained (80 bytes) after the full frame.
+        assert_eq!(p.release, 0);
+        assert_eq!(p.slot_bytes[28], 80);
+        // Shrinking to 4x2 gives a 64-byte two-frame budget. Slot 1 is
+        // overwritten with 32 bytes, so slot 28 must be explicitly cleared.
+        p.update(4, [4, 2], None);
+        assert_eq!(p.upload.slot, 1);
+        assert_eq!(p.upload.rows, 2);
+        assert_eq!(p.slot_bytes[1], 4 * 2 * 4);
+        assert_eq!(p.slot_bytes[28], 0);
+        assert_eq!(p.release, 1u64 << 28);
+        let total: usize = p.slot_bytes.iter().sum();
+        assert_eq!(total, 32);
+        assert!(total <= 4 * 2 * 4 * TEXTURE_FRAMES);
+    }
+
+    #[test]
+    fn invalidation_keeps_retained_slot_accounting_and_release_masks() {
+        let mut p = Plan::default();
+        assert_eq!(p.slot_bytes, [0; 64]);
+        p.update(1, [10, 20], None);
+        p.update(2, [10, 20], Some([18, 2, 2]));
+        p.update(3, [10, 20], None);
+        assert_eq!(p.slot_bytes[28], 80);
+        // Tab switches call invalidate while the physical slot stays allocated.
+        p.invalidate();
+        assert_eq!(p.slot_bytes[28], 80);
+        p.update(4, [10, 20], None);
+        assert_eq!(p.slot_bytes[28], 80);
+        assert_eq!(p.release, 0);
+        // Shrinking the frame requires explicit cleanup of the stale slot.
+        p.update(5, [4, 2], None);
+        assert_eq!(p.release, 1u64 << 28);
+        // Acknowledging the upload and invalidating before the UI consumes the
+        // mask must not discard the pending cleanup.
+        p.uploaded();
+        assert_eq!(p.release, 1u64 << 28);
+        p.invalidate();
+        assert_eq!(p.release, 1u64 << 28);
+        assert_eq!(p.slot_bytes[28], 0);
+    }
+
+    #[test]
+    fn adjacent_bands_merge_across_stationary_and_moving_layers() {
+        let scroll = Scroll {
+            top_rows: TOP,
+            bottom_rows: BOTTOM,
+        };
+        let mut m = Model::new();
+        let base = expected_frame(0);
+        m.frame(1, 1, &base, None, scroll);
+        assert_eq!(m.plan.bands.len(), 1);
+        assert_eq!(m.plan.bands[0].y, 0);
+        assert_eq!(m.plan.bands[0].rows, H);
+        assert_eq!(m.plan.bands[0].source, 0);
+        assert_eq!(m.rendered(), base);
+    }
+
+    #[test]
+    fn preview_rejects_overlapping_slices_and_invalid_texture_offsets() {
+        let mut p = Plan::default();
+        p.size = [10, H];
+        p.frame = 1;
+        p.frame_id = 1;
+        p.scroll = Scroll::default();
+        let overscan = Slice {
+            slot: 1,
+            y: -1,
+            source: 0,
+            rows: H + 2,
+            height: H + 2,
+            fixed: false,
+        };
+        p.slices = vec![
+            overscan,
+            Slice {
+                slot: 28,
+                ..overscan
+            },
+        ];
+        // Both translated slices cover the complete viewport.
+        assert!(!p.preview(1, 1, 0, 0));
+        p.slices = vec![Slice {
+            slot: 1,
+            y: 0,
+            source: H - 2,
+            rows: 4,
+            height: H,
+            fixed: false,
+        }];
+        // source + rows exceeds the texture height.
+        assert!(!p.preview(1, 1, 0, 0));
     }
 
     const H: usize = 60;

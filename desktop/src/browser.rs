@@ -61,6 +61,20 @@ pub fn destination(text: &str) -> Option<String> {
     .then(|| u.into())
 }
 
+/// Chromium drives tab throbbers from `BrowserView::UpdateLoadingAnimations`
+/// with a repeating timer of `kAnimationUpdateInterval = 30 ms`. Quantizing
+/// the packed phase clock to the same steps makes the Blood UI repaint the
+/// spinner on Chromium's cadence instead of on every poll.
+const LOADING_ANIMATION_INTERVAL_MS: u64 = 30;
+
+/// Floor an elapsed millisecond count to the throbber's 30 ms cadence, clamped
+/// to the range that fits beside the two low phase bits.
+fn quantize_loading_elapsed(elapsed_ms: u128) -> u64 {
+    let max = u64::MAX >> 2;
+    let elapsed = elapsed_ms.min(u128::from(max)) as u64;
+    elapsed - elapsed % LOADING_ANIMATION_INTERVAL_MS
+}
+
 /// Per-tab navigation phase. It occupies the low two bits of
 /// [`Tab::loading_phase`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -109,21 +123,20 @@ pub struct Tab {
 
 impl Tab {
     /// Packed loading state: bits 0-1 are 0 idle, 1 waiting, 2 loading; the
-    /// remaining bits are elapsed milliseconds in the current phase. Elapsed
-    /// time comes from `std::time::Instant`, so it is monotonic and never
-    /// jumps backwards; idle is always exactly 0.
+    /// remaining bits are elapsed milliseconds in the current phase, quantized
+    /// to Chromium's 30 ms throbber cadence. Elapsed time comes from
+    /// `std::time::Instant`, so it is monotonic and never jumps backwards;
+    /// idle is always exactly 0.
     pub fn loading_phase(&self) -> u64 {
         if self.phase == LoadingPhase::Idle {
             return 0;
         }
-        let max = (u64::MAX >> 2) as u128;
         let elapsed = self
             .phase_started
             .or(self.navigation_started)
             .map(|start| start.elapsed().as_millis())
-            .unwrap_or(0)
-            .min(max) as u64;
-        (elapsed << 2) | self.phase as u64
+            .unwrap_or(0);
+        (quantize_loading_elapsed(elapsed) << 2) | self.phase as u64
     }
 
     /// A navigation was requested (`Page.navigate`, `Page.reload` or a history
@@ -313,6 +326,9 @@ fn apply_reply_error(
 
 // Cap page cursor queries to 50 Hz (within the 30-60 Hz UI budget).
 const CURSOR_INTERVAL: Duration = Duration::from_millis(20);
+// Scrolling can change the element under a stationary pointer. Wait for this
+// much wheel idle time before re-sampling once, instead of querying per frame.
+const CURSOR_REFRESH_DELAY: Duration = Duration::from_millis(80);
 
 /// Page cursor state for the active tab. At most one Runtime.evaluate is in
 /// flight; rapid pointer moves overwrite a single latest pending position.
@@ -325,13 +341,21 @@ struct CursorState {
     last_requested: Option<(f32, f32)>,
     last_sent: Option<Instant>,
     last_position: Option<(f32, f32)>,
+    /// A page mouse button is held. Chromium freezes the cursor for the
+    /// duration of a drag capture, so no cursor JavaScript is queried until
+    /// the final button is released.
+    captured: bool,
+    /// Trailing-edge deadline for a stationary cursor refresh after scrolling.
+    /// Reset by each wheel event so a scroll burst produces one lookup.
+    refresh_due: Option<Instant>,
 }
 
 impl CursorState {
     /// Latest position that may be queried now, or None while a request is in
-    /// flight, the position was already requested, or the rate limit applies.
+    /// flight, a drag is captured, the position was already requested, or the
+    /// rate limit applies.
     fn ready(&self, now: Instant) -> Option<(f32, f32)> {
-        if self.in_flight.is_some() {
+        if self.captured || self.in_flight.is_some() {
             return None;
         }
         let pos = self.pending?;
@@ -347,10 +371,55 @@ impl CursorState {
         Some(pos)
     }
 
+    /// Record a hover move. Repeating the same point is not a new sample, and
+    /// moves during a drag capture only update the remembered position. A real
+    /// move cancels a deferred scroll refresh and may query immediately.
     fn moved(&mut self, x: f32, y: f32) {
         let pos = (x, y);
+        let same = self.last_position == Some(pos);
         self.last_position = Some(pos);
+        if self.captured {
+            return;
+        }
+        if !same {
+            self.refresh_due = None;
+        }
+        if same && (self.pending == Some(pos) || self.last_requested == Some(pos)) {
+            return;
+        }
         self.pending = Some(pos);
+    }
+
+    /// Start a drag capture: drop any queued hover sample and suppress new
+    /// cursor queries until release. Any reply still in flight belongs to the
+    /// hover before the capture and is ignored.
+    fn capture(&mut self) {
+        if self.captured {
+            return;
+        }
+        self.captured = true;
+        self.pending = None;
+        self.refresh_due = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+    }
+
+    /// Finish a drag capture at (x, y). The release point is queried once even
+    /// if it equals the last hover sample, because the page may have changed
+    /// while the button was held. Returns whether capture was active.
+    fn release(&mut self, x: f32, y: f32) -> bool {
+        if !self.captured {
+            return false;
+        }
+        self.captured = false;
+        self.last_position = Some((x, y));
+        self.pending = Some((x, y));
+        self.refresh_due = None;
+        // Drop any reply that was issued before the capture ended.
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = None;
+        self.last_requested = None;
+        true
     }
 
     fn sent(&mut self, id: u64, pos: (f32, f32), now: Instant) {
@@ -366,6 +435,9 @@ impl CursorState {
         if self.in_flight == Some(id) {
             self.in_flight = None;
             self.code = code;
+            if self.pending == self.last_requested {
+                self.pending = None;
+            }
         }
     }
 
@@ -373,6 +445,9 @@ impl CursorState {
         if self.in_flight == Some(id) {
             self.in_flight = None;
             self.code = 0;
+            if self.pending == self.last_requested {
+                self.pending = None;
+            }
         }
     }
 
@@ -384,6 +459,8 @@ impl CursorState {
         self.last_requested = None;
         self.last_sent = None;
         self.last_position = None;
+        self.captured = false;
+        self.refresh_due = None;
     }
 
     /// Drop the current sample and any in-flight reply but keep the last
@@ -395,6 +472,7 @@ impl CursorState {
         self.pending = None;
         self.last_requested = None;
         self.last_sent = None;
+        self.refresh_due = None;
     }
 
     /// A document navigation invalidates the old page's cursor and reply, then
@@ -402,6 +480,38 @@ impl CursorState {
     fn navigate(&mut self) {
         self.invalidate();
         self.pending = self.last_position;
+    }
+
+    /// Scrolling moved the page under the pointer. Reset a trailing-edge
+    /// refresh deadline instead of querying per frame; a real pointer move
+    /// cancels the deadline and queries immediately.
+    fn scrolled(&mut self, x: f32, y: f32, now: Instant) {
+        if self.captured {
+            return;
+        }
+        self.last_position = Some((x, y));
+        self.pending = None;
+        self.refresh_due = Some(now + CURSOR_REFRESH_DELAY);
+    }
+
+    /// Promote a settled scroll refresh to a pending sample. Wait for any
+    /// actual in-flight lookup to finish so continuous scrolling never raises
+    /// the number of outstanding cursor evaluations above one.
+    fn tick(&mut self, now: Instant) {
+        let Some(due) = self.refresh_due else {
+            return;
+        };
+        if self.captured || now < due || self.in_flight.is_some() {
+            return;
+        }
+        self.refresh_due = None;
+        let Some(pos) = self.last_position else {
+            return;
+        };
+        // The page moved since the last sample, so the same coordinates must
+        // be queried again even though they deduplicate normal mouse moves.
+        self.last_requested = None;
+        self.pending = Some(pos);
     }
 }
 
@@ -828,6 +938,8 @@ impl Browser {
     /// Pointer moved to (x, y) in page CSS pixels. The CSS cursor at that
     /// point is queried over CDP Runtime.evaluate, coalescing rapid moves to
     /// one request in flight plus the latest position at up to 50 Hz.
+    /// Repeating the same position or moving during a drag capture does not
+    /// schedule another query.
     pub fn cursor_move(&mut self, x: f32, y: f32) {
         if !x.is_finite() || !y.is_finite() {
             return;
@@ -835,10 +947,35 @@ impl Browser {
         self.cursor.moved(x, y);
         self.pump_cursor(Instant::now());
     }
+    /// A page mouse button was pressed. Keep tracking the pointer position
+    /// without querying the page until [`Browser::cursor_release`].
+    pub fn cursor_capture(&mut self) {
+        self.cursor.capture();
+    }
+    /// The last page mouse button was released at (x, y). Query that point
+    /// once so the cursor reflects the element under the release, even if it
+    /// equals the last hover position.
+    pub fn cursor_release(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if self.cursor.release(x, y) {
+            self.pump_cursor(Instant::now());
+        }
+    }
     /// Pointer left the page. Restore the arrow immediately and ignore any
     /// pending or in-flight cursor sample.
     pub fn cursor_leave(&mut self) {
         self.cursor.leave();
+    }
+    /// A wheel event scrolled the page by (x, y). Schedule one trailing-edge
+    /// cursor lookup after the scroll burst settles; full repaints scroll the
+    /// same way, so this does not depend on damage metadata.
+    pub fn cursor_scrolled(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.cursor.scrolled(x, y, Instant::now());
     }
     /// Current page cursor code:
     /// 0 arrow/default/auto, 1 text, 2 pointer, 3 WE, 4 NS, 5 cross, 6 wait,
@@ -847,6 +984,7 @@ impl Browser {
         self.cursor.code
     }
     fn pump_cursor(&mut self, now: Instant) {
+        self.cursor.tick(now);
         let Some(pos) = self.cursor.ready(now) else { return };
         let Some(tab) = self.tabs.get(self.active) else { return };
         if tab.sid.is_empty() {
@@ -1372,11 +1510,11 @@ impl Browser {
                 .as_u64()
                 .is_some_and(|id| matches!(self.pending.get(&id), Some(Request::Cursor(..))));
             let before = self.cursor.code;
+            let error = v.get("error").is_some() || v["result"].get("errorText").is_some();
             // Mouse movement, screencast ACKs and viewport changes return
             // empty replies. Process them without rebuilding the entire UI.
             changed |= v.get("method").is_some_and(|m| m != "Page.frameResized")
-                || v.get("error").is_some()
-                || v["result"].get("errorText").is_some()
+                || (!cursor_reply && error)
                 || v["id"].as_u64().is_some_and(|id| {
                     self.pending.contains_key(&id)
                         && !matches!(self.pending.get(&id), Some(Request::Cursor(..)))
@@ -1546,7 +1684,9 @@ mod tests {
         assert!(tab.loading);
         assert_eq!(tab.loading_phase() & 3, 1);
         tab.phase_started = Some(ago(50));
-        assert!(tab.loading_phase() >> 2 >= 50);
+        let elapsed = tab.loading_phase() >> 2;
+        assert!(elapsed >= LOADING_ANIMATION_INTERVAL_MS);
+        assert_eq!(elapsed % LOADING_ANIMATION_INTERVAL_MS, 0);
 
         // frameStartedLoading stays in Waiting (provisional) and keeps the
         // monotonic clock of the navigation/phase.
@@ -1570,7 +1710,9 @@ mod tests {
         tab.frame_navigated(Some("main"));
         let after = tab.loading_phase();
         assert_eq!(after & 3, 2);
-        assert!(after >> 2 >= before >> 2 && before >> 2 >= 40);
+        assert!(after >> 2 >= before >> 2);
+        assert!(before >> 2 >= LOADING_ANIMATION_INTERVAL_MS);
+        assert_eq!((after >> 2) % LOADING_ANIMATION_INTERVAL_MS, 0);
 
         tab.load_event_fired();
         assert!(!tab.loading && tab.loading_phase() == 0);
@@ -1580,6 +1722,35 @@ mod tests {
         assert_eq!(tab.loading_phase() & 3, 1);
         assert!(tab.navigation_started.unwrap() >= navigation_start);
         assert!(tab.phase_started.unwrap() > phase_start);
+    }
+
+    #[test]
+    fn loading_phase_quantizes_to_chromium_30ms_cadence() {
+        assert_eq!(LOADING_ANIMATION_INTERVAL_MS, 30);
+        let max = u64::MAX >> 2;
+        let clamped = max - max % LOADING_ANIMATION_INTERVAL_MS;
+        for (elapsed, expected) in [
+            (0u128, 0u64),
+            (1, 0),
+            (29, 0),
+            (30, 30),
+            (59, 30),
+            (60, 60),
+            (89, 60),
+            (90, 90),
+            (1000, 990),
+            (u128::from(max), clamped),
+            (u128::MAX, clamped),
+        ] {
+            assert_eq!(quantize_loading_elapsed(elapsed), expected, "{elapsed}");
+        }
+        // A freshly started navigation stays on tick 0 until the first
+        // Chromium timer step, so consecutive polls within 30 ms are identical
+        // and cannot invalidate the Blood UI scene.
+        let mut tab = Tab::default();
+        let _ = tab.begin_navigation();
+        assert_eq!(tab.loading_phase() & 3, 1);
+        assert_eq!(tab.loading_phase() >> 2, 0);
     }
 
     #[test]
@@ -1887,6 +2058,156 @@ mod tests {
             cursor.ready(t1 + Duration::from_millis(100)),
             Some((13.0, 20.0))
         );
+    }
+
+    #[test]
+    fn cursor_state_skips_identical_moves_and_drag_capture() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(10.0, 20.0);
+        cursor.sent(1, (10.0, 20.0), t0);
+        cursor.finish(1, 2);
+        assert_eq!(cursor.code, 2);
+
+        // A repeated move at the same point schedules nothing.
+        cursor.moved(10.0, 20.0);
+        assert_eq!(cursor.pending, None);
+        assert_eq!(cursor.ready(t0 + Duration::from_millis(100)), None);
+
+        // Drag capture suppresses queries while recording the live pointer;
+        // wheel scrolls during the drag do not schedule queries either.
+        cursor.capture();
+        cursor.moved(30.0, 40.0);
+        assert_eq!(cursor.last_position, Some((30.0, 40.0)));
+        assert_eq!(cursor.pending, None);
+        cursor.scrolled(30.0, 40.0, t0);
+        assert_eq!(cursor.pending, None);
+        assert_eq!(cursor.refresh_due, None);
+        assert_eq!(cursor.ready(t0 + Duration::from_millis(100)), None);
+        cursor.moved(35.0, 45.0);
+        assert_eq!(cursor.last_position, Some((35.0, 45.0)));
+        assert_eq!(cursor.pending, None);
+
+        // Releasing queries once, even when the release point equals the last
+        // requested hover point, because the page may have changed mid-drag.
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(cursor.release(10.0, 20.0));
+        assert_eq!(cursor.last_position, Some((10.0, 20.0)));
+        assert_eq!(cursor.pending, Some((10.0, 20.0)));
+        assert_eq!(cursor.last_requested, None);
+        assert_eq!(cursor.ready(t1), Some((10.0, 20.0)));
+        cursor.sent(2, (10.0, 20.0), t1);
+        cursor.finish(2, 2);
+
+        // Another release without capture is ignored.
+        assert!(!cursor.release(50.0, 60.0));
+        assert_eq!(cursor.pending, None);
+
+        // After an invalidation the same coordinates are sampled again: the
+        // deduplication must not survive a page change.
+        cursor.invalidate();
+        cursor.moved(10.0, 20.0);
+        assert_eq!(
+            cursor.ready(t1 + Duration::from_millis(100)),
+            Some((10.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn cursor_state_drag_release_drops_pre_capture_reply() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(10.0, 20.0);
+        cursor.sent(1, (10.0, 20.0), t0);
+        cursor.finish(1, 2);
+        cursor.moved(30.0, 40.0);
+        cursor.sent(2, (30.0, 40.0), t0);
+        cursor.capture();
+        cursor.moved(35.0, 45.0);
+        assert!(cursor.release(35.0, 45.0));
+        // The reply from before the capture cannot override the release.
+        cursor.finish(2, 5);
+        assert_eq!(cursor.code, 2);
+        assert_eq!(
+            cursor.ready(t0 + Duration::from_millis(100)),
+            Some((35.0, 45.0))
+        );
+    }
+
+    #[test]
+    fn cursor_wheel_refresh_coalesces_to_one_trailing_edge_lookup() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(120.0, 45.0);
+        cursor.sent(1, (120.0, 45.0), t0);
+        cursor.finish(1, 2);
+        assert_eq!(cursor.code, 2);
+
+        // Without a change, the identical position stays deduplicated.
+        cursor.moved(120.0, 45.0);
+        assert_eq!(cursor.ready(t0 + Duration::from_millis(100)), None);
+
+        // A burst of wheel events pushes the trailing deadline forward and
+        // schedules nothing while the burst is active.
+        let t1 = t0 + Duration::from_millis(100);
+        cursor.scrolled(120.0, 45.0, t1);
+        cursor.tick(t1 + Duration::from_millis(60));
+        assert_eq!(cursor.pending, None);
+        cursor.scrolled(120.0, 45.0, t1 + Duration::from_millis(40));
+        cursor.tick(t1 + Duration::from_millis(110));
+        assert_eq!(cursor.pending, None);
+
+        // One lookup is due 80 ms after the last wheel event; it re-samples
+        // the same coordinates because the page moved under the pointer.
+        let due = t1 + Duration::from_millis(40) + CURSOR_REFRESH_DELAY;
+        cursor.tick(due);
+        assert_eq!(cursor.pending, Some((120.0, 45.0)));
+        assert_eq!(cursor.last_requested, None);
+        assert_eq!(cursor.ready(due), Some((120.0, 45.0)));
+        cursor.sent(2, (120.0, 45.0), due);
+        cursor.finish(2, 2);
+
+        // A real mouse move cancels the deferred lookup and is queried at the
+        // normal 50 Hz cadence instead.
+        let t2 = due + Duration::from_millis(10);
+        cursor.scrolled(120.0, 45.0, t2);
+        assert_eq!(cursor.refresh_due, Some(t2 + CURSOR_REFRESH_DELAY));
+        cursor.moved(200.0, 50.0);
+        assert_eq!(cursor.refresh_due, None);
+        assert_eq!(cursor.pending, Some((200.0, 50.0)));
+        assert_eq!(
+            cursor.ready(due + Duration::from_millis(20)),
+            Some((200.0, 50.0))
+        );
+    }
+
+    #[test]
+    fn cursor_wheel_refresh_keeps_single_in_flight_lookup() {
+        let t0 = Instant::now();
+        let mut cursor = CursorState::default();
+        cursor.moved(120.0, 45.0);
+        cursor.sent(1, (120.0, 45.0), t0);
+        let t1 = t0 + Duration::from_millis(10);
+        cursor.scrolled(120.0, 45.0, t1);
+        // Continuous scrolling neither clears the actual request in flight nor
+        // queues another evaluation behind it.
+        assert_eq!(cursor.in_flight, Some(1));
+        for n in 1u64..=4 {
+            let at = t1 + Duration::from_millis(n * 16);
+            cursor.scrolled(120.0, 45.0, at);
+            cursor.tick(at);
+            assert_eq!(cursor.in_flight, Some(1));
+            assert_eq!(cursor.pending, None);
+            assert_eq!(cursor.ready(at), None);
+        }
+        // Only after the actual reply and the burst's trailing delay is one
+        // replacement lookup scheduled, even at the same coordinates.
+        let done = t1 + Duration::from_millis(200);
+        cursor.finish(1, 2);
+        cursor.tick(done);
+        assert_eq!(cursor.pending, Some((120.0, 45.0)));
+        assert_eq!(cursor.last_requested, None);
+        assert_eq!(cursor.ready(done), Some((120.0, 45.0)));
     }
 
     #[test]

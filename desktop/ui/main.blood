@@ -39,6 +39,14 @@ const PAGE_OPT: u64 = 1
 const PAGE_CMD: u64 = 2
 const PAGE_CTRL: u64 = 4
 const PAGE_SHIFT: u64 = 8
+// Page textures live in slot 1 and patch slots 28..59; 2..27 are icons.
+const PAGE_SLOT: u64 = 1
+const PATCH_SLOT_FIRST: u64 = 28
+const PATCH_SLOT_END: u64 = 60
+
+priv fn is_page_slot(slot: u64) -> bool {
+    slot == PAGE_SLOT || (slot >= PATCH_SLOT_FIRST && slot < PATCH_SLOT_END)
+}
 
 struct Action {
     op: u64
@@ -929,11 +937,21 @@ priv fn update(mut s: State, mut window: ui.Window, mut scratch: buf<u8>, mut pi
     s.background = Controller.value(19).to_u32()
     let scale = Controller.value(15).to_f32() / 96.0
     s.bitmap = ui.Size { w: w.to_f32() / scale, h: h.to_f32() / scale }
-    if !window.upload_external(slot, data, w, rows, ui.PixelOrder.Rgba8) { return false }
+    // Read the mask before the upload and apply it only after the upload
+    // succeeds, so a failed upload leaves both the pending mask and old state.
+    // `release` is only the compositor's explicit eviction mask for stale page
+    // textures over the retained byte budget. Retained invisible slots are
+    // reused by a later upload: the pinned D3D12 backend already waits for the
+    // GPU and frees the previous texture when an external slot is overwritten,
+    // so clearing every released slot synchronously would add a redundant wait
+    // per frame. Never clear the slot being uploaded or one of the icon slots.
     let release = Controller.value(18)
+    if !window.upload_external(slot, data, w, rows, ui.PixelOrder.Rgba8) { return false }
     if release != 0 {
-        for i in 1u64..60u64 {
-            if (release >> i) & 1 != 0 { window.clear_external(ui.ExternalSlot { raw: i.to_u32() }) }
+        for i in 1u64..PATCH_SLOT_END {
+            if is_page_slot(i) && i != slot.raw.to_u64() && (release >> i) & 1 != 0 {
+                window.clear_external(ui.ExternalSlot { raw: i.to_u32() })
+            }
         }
     }
     s.bands.clear()
@@ -1197,6 +1215,17 @@ test "library and frame dimensions" {
     let size = page_size(1120.0, 760.0, 1, HEADER)
     assert size.w == 840.0 && size.h == 674.0
     assert page_size(1320.0, 900.0, 0, HEADER + BOOKMARK_BAR).h == 780.0
+}
+
+test "released page slots skip the upload slot and icon slots" {
+    let release = (1u64 << 1) | (1u64 << 2) | (1u64 << 28) | (1u64 << 59)
+    let upload: u64 = 1
+    let cleared: Vec<u64> = []
+    for i in 1u64..PATCH_SLOT_END {
+        if is_page_slot(i) && i != upload && (release >> i) & 1 != 0 { cleared.push(i) }
+    }
+    assert cleared.len() == 2 && cleared[0] == 28 && cleared[1] == 59
+    assert !is_page_slot(0) && !is_page_slot(2) && !is_page_slot(27) && !is_page_slot(60)
 }
 
 test "Windows frame geometry at standard tab widths" {

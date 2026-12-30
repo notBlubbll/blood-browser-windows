@@ -29,6 +29,25 @@ thread_local! {
     static HOST: RefCell<Option<Controller>> = const { RefCell::new(None) };
 }
 
+/// Whether an action can synchronously change state the Blood UI reads.
+/// Fire-and-forget CDP requests (new/close/duplicate/background tab, stop)
+/// and no-op actions become visible through the resulting events, frames or
+/// command replies instead, so they must not force an extra whole-scene
+/// repaint of their own.
+fn action_repaints(op: u64) -> bool {
+    matches!(op, 2 | 4..=9 | 11 | 14..=19)
+}
+
+/// Keep the controller's copy of the effective UI cursor in step with the
+/// browser/picker and request a repaint only when it actually changed.
+fn sync_cursor(c: &mut Controller) {
+    let cursor = if c.tools.picking { 5 } else { c.browser.page_cursor() as u64 };
+    if cursor != c.cursor {
+        c.cursor = cursor;
+        c.dirty = true;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn shell_start_host(host: u64, wake: extern "C" fn(u64)) -> u64 {
     let arg = std::env::args().nth(1);
@@ -134,11 +153,7 @@ pub extern "C" fn shell_poll(w: u64, h: u64, dpi: u64) -> u64 {
         if c.tools.picking != picking {
             c.browser.cursor_leave();
         }
-        let cursor = if c.tools.picking { 5 } else { c.browser.page_cursor() as u64 };
-        if cursor != c.cursor {
-            c.cursor = cursor;
-            c.dirty = true;
-        }
+        sync_cursor(c);
         (std::mem::take(&mut c.dirty) || events || bars) as u64
     })
 }
@@ -325,10 +340,10 @@ pub unsafe extern "C" fn shell_action(
         let mut slot=host.borrow_mut();
         let Some(c)=slot.as_mut() else {return};
         let b=&mut c.browser;
-        c.dirty |= op<20;
+        c.dirty |= action_repaints(op);
         if c.tools.picking && c.buttons == 0 {
             match op {
-                20 => { c.tools.action(b, 17, x, y); return; }
+                20 => { c.tools.action(b, 17, x, y); c.dirty = true; return; }
                 22 => { c.tools.send(format!("hover {} {}", x as i32, y as i32)); return; }
                 31 => c.tools.send("hide".into()),
                 25 if arg == 27 => { c.tools.action(b, 18, x, y); b.cursor_leave(); c.cursor = 0; c.dirty = true; return; }
@@ -341,11 +356,6 @@ pub unsafe extern "C" fn shell_action(
                 c.tools.action(b, op, x, y);
                 if c.tools.picking != picking {
                     b.cursor_leave();
-                }
-                let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
-                if cursor != c.cursor {
-                    c.cursor = cursor;
-                    c.dirty = true;
                 }
             }
             1=>b.new_tab(&home()),
@@ -370,11 +380,7 @@ pub unsafe extern "C" fn shell_action(
                     if arg == 2 || arg == 4 { 22 } else { op }, [x, y], mods & 8 != 0
                 ) {
                     b.cursor_leave();
-                    let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
-                    if cursor != c.cursor {
-                        c.cursor = cursor;
-                        c.dirty = true;
-                    }
+                    sync_cursor(c);
                     return;
                 }
                 let (button, bit) = match op {
@@ -386,25 +392,32 @@ pub unsafe extern "C" fn shell_action(
                 if op == 20 {
                     if bit == 2 { b.watch_context(); } else { b.cancel_context(); }
                     c.buttons |= bit;
+                    b.cursor_capture();
                 } else if op == 21 {
                     if c.buttons & bit == 0 { return; }
                     c.buttons &= !bit;
                 }
                 let kind = ["mousePressed","mouseReleased","mouseMoved","mouseWheel"][(op-20) as usize];
-                b.command("Input.dispatchMouseEvent",json!({"type":kind,"x":x,"y":y,"deltaX":dx,"deltaY":dy,
+                let sent = b.command("Input.dispatchMouseEvent",json!({"type":kind,"x":x,"y":y,"deltaX":dx,"deltaY":dy,
                     "button":button,"buttons":c.buttons,
                     "clickCount":if bit == 0 {0} else {(arg >> 8).max(1)},"modifiers":mods}));
                 if op == 22 {
                     if c.tools.picking {
                         b.cursor_leave();
                     } else {
+                        // Re-arm capture if a leave event cleared it while a
+                        // button is still held over the page.
+                        if c.buttons != 0 {
+                            b.cursor_capture();
+                        }
                         b.cursor_move(x, y);
                     }
-                    let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
-                    if cursor != c.cursor {
-                        c.cursor = cursor;
-                        c.dirty = true;
-                    }
+                } else if op == 23 && sent != 0 && !c.tools.picking {
+                    // Coalesce stationary cursor refreshes for the whole
+                    // scroll burst (including full-repaint scrolls).
+                    b.cursor_scrolled(x, y);
+                } else if op == 21 && c.buttons == 0 && !c.tools.picking && x >= 0. && y >= 0. {
+                    b.cursor_release(x, y);
                 }
                 if op == 21 && bit == 2 {
                     if x >= 0. && y >= 0. { b.finish_context(); } else { b.cancel_context(); }
@@ -423,11 +436,6 @@ pub unsafe extern "C" fn shell_action(
             31 | 32 => {
                 b.cursor_leave();
                 c.bars.pointer(op, [x, y], false);
-                let cursor = if c.tools.picking { 5 } else { b.page_cursor() as u64 };
-                if cursor != c.cursor {
-                    c.cursor = cursor;
-                    c.dirty = true;
-                }
             }
             33 => {
                 b.move_tab((arg & 0xffff_ffff) as usize, (arg >> 32) as usize);
@@ -436,5 +444,27 @@ pub unsafe extern "C" fn shell_action(
             90 if c.test=>b.evaluate_check("document.body.style.background==='blue' && document.querySelector('input').value==='Blood' && scrollY>0"),
             _=>{}
         }
+        sync_cursor(c);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action_repaints;
+
+    #[test]
+    fn pure_page_input_and_async_actions_do_not_request_a_repaint() {
+        // Actions that synchronously change state the Blood UI reads.
+        for op in [2, 4, 5, 6, 7, 8, 9, 11, 14, 15, 16, 17, 18, 19] {
+            assert!(action_repaints(op), "op {op} changes visible state");
+        }
+        // No-ops and fire-and-forget CDP requests; their events, frames,
+        // replies (or explicit paths such as op 33) drive the next repaint.
+        for op in [0, 1, 3, 10, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 31, 32, 33, 90] {
+            assert!(
+                !action_repaints(op),
+                "op {op} must not force an immediate repaint"
+            );
+        }
+    }
 }
