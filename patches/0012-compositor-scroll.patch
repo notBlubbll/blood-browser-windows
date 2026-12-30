@@ -1,0 +1,222 @@
+diff --git a/pkg/app/cdp_page.blood b/pkg/app/cdp_page.blood
+index 52ad5f5..fa1e0ba 100644
+--- a/pkg/app/cdp_page.blood
++++ b/pkg/app/cdp_page.blood
+@@ -416,6 +416,12 @@ priv fn cdp_page(move io: net.Handle, open: std.json.Value, config: CdpPageConfi
+             send_reply(mut tabs[k], page.host.tools)
+             if gone { damaged = damaged || tabs[k].damaged; forget_window(mut tabs,k); let _ = try tabs.remove(k); continue }
+             look = std.num.min(look, next_look(tabs[k], page))
++            // Publish compositor scroll previews before cast_tick paints.
++            // Previews only translate the last authoritative frame, so this
++            // does not wait for the cast cadence or an outstanding ack. Flush
++            // first so the desktop gets the preview before rendering starts.
++            cast_previews(mut tabs[k], mut page)
++            send_reply(mut tabs[k], page.host.tools)
+             look = std.num.min(look, cast_tick(mut tabs[k], mut page))
+             send_reply(mut tabs[k], page.host.tools)
+             k += 1
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 9795125..8ceac25 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -50,6 +50,17 @@ priv struct Cast {
+     marks: u64 = 0
+     hash: u64 = 0
+     at: u64 = 0
++    /// Display origin (device rows) of the authoritative frame named by raw_id.
++    /// Previews always measure their delta from this published base, never
++    /// from an earlier preview or an attempted paint.
++    base_y: f32 = 0.0
++    /// Last Blood.scrollPreview sent against raw_id: its delta and bands, and
++    /// whether the compositor currently holds a shifted preview.
++    preview_base: u64 = 0
++    preview_delta: i32 = 0
++    preview_top: u32 = 0
++    preview_bottom: u32 = 0
++    preview_on: bool = false
+ }
+ 
+ /// Pictures are at least this far apart. Slower than a screen, and enough for any video.
+@@ -246,7 +257,11 @@ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32, top: u32, bottom
+     c.casts[i].raw_id = c.casts[i].sent
+     c.casts[i].frame_top = top
+     c.casts[i].frame_bottom = bottom
++    c.casts[i].base_y = c.casts[i].origin_y
+     c.casts[i].preview_pending = false
++    c.casts[i].preview_on = false
++    c.casts[i].preview_base = c.casts[i].raw_id
++    c.casts[i].preview_delta = 0
+     c.casts[i].last_shift = shift
+     let x: view Cast = c.casts[i]
+     let session = x.session
+@@ -256,11 +271,124 @@ priv fn publish_rows(mut c: Cdp, i: u64, rows: u64, shift: i32, top: u32, bottom
+ 
+ /// Tell a client with retained GPU rows where the current clean frame moved.
+ /// This is only an early hint; the authoritative Blood.frame follows.
++/// A zero delta withdraws the preview without replacing the base frame.
+ priv fn send_preview(mut c: Cdp, i: u64, delta: i32, top: u32, bottom: u32) {
++    let session = c.casts[i].session
++    let base = c.casts[i].raw_id
+     c.casts[i].preview_pending = true
++    c.casts[i].preview_base = base
++    c.casts[i].preview_delta = delta
++    c.casts[i].preview_top = top
++    c.casts[i].preview_bottom = bottom
++    c.casts[i].preview_on = delta != 0
++    let payload = "{\"baseFrameId\":${base},\"scrollRows\":$delta,\"scrollTopRows\":$top,\"scrollBottomRows\":$bottom}"
++    c.emit_to(session, "Blood.scrollPreview", payload)
++}
++
++/// Certified compositor motion of cast `i` relative to its authoritative base:
++/// (scroll rows, stationary top rows, stationary bottom rows). None when the
++/// retained base must not be shifted: no published base, stale DOM/style/fonts,
++/// nested or unsupported scene, geometry change, misaligned motion, or
++/// stationary bands that differ from the ones Blood.frame certified.
++priv fn preview_motion(mut p: web.Page, c: Cdp, i: u64) -> Option<(i32, u32, u32)> {
+     let x: view Cast = c.casts[i]
+-    let payload = "{\"baseFrameId\":${x.raw_id},\"scrollRows\":$delta,\"scrollTopRows\":$top,\"scrollBottomRows\":$bottom}"
+-    c.emit_to(x.session, "Blood.scrollPreview", payload)
++    if x.surface.len() != 32 || !x.incremental || x.every != 1 { return .None }
++    if x.raw_id == 0 || x.raw_id != x.sent || x.frame_key == 0 || x.last_w == 0 || x.last_h == 0 {
++        return .None
++    }
++    // A failed or unchanged cast_one attempt can move origin_y ahead of what
++    // raw_id names. Never measure a preview from that unattempted state.
++    if x.origin_y != x.base_y { return .None }
++    if x.loader != c.frames[0].loader || x.style_pass != p.host.view.style_pass || x.fonts != p.host.db.version {
++        return .None
++    }
++    let (size, zoom) = p.host.shown_size()
++    let was = p.host.o.scale
++    let fit = zoom.to_f64()
++    if x.width > 0.0 { fit = std.f64.min(fit, x.width / (size.w * was).to_f64()) }
++    if x.height > 0.0 { fit = std.f64.min(fit, x.height / (size.h * was).to_f64()) }
++    let scale = was * fit.to_f32()
++    p.host.o.scale = scale
++    defer { p.host.o.scale = was }
++    if scale < 1.0 || scale > 4.0 { return .None }
++    // Snap and geometry exactly as cast_one computes them for Blood.frame.
++    let y = p.host.view.scroll.y * scale
++    if x.snap_scroll { y = y.round() }
++    if !y.is_finite() || y < 0.0 || y >= 1048576.0 || y != y.round() { return .None }
++    let clip = base.Rect { x: p.host.view.scroll.x, y: if x.snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
++    let (width, height) = shot_size(clip, scale)
++    if width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
++    if width != x.last_w || height != x.last_h || scale != x.scale ||
++       clip.x != x.origin_x || clip.w != x.origin_w { return .None }
++    let delta = y - x.base_y
++    if !delta.is_finite() || delta == 0.0 || delta != delta.round() ||
++       delta.abs() >= height.to_f32() * 0.75 { return .None }
++    // A clean scene hash covers DOM edits, style changes, fonts and nested
++    // scroll offsets; a changed scene must wait for a full authoritative frame.
++    let scene = p.host.scroll_scene()
++    if scene == 0 || scene != x.frame_key { return .None }
++    let shift = delta.to_i32()
++    let css_delta = (delta / scale).round().to_i32()
++    let (tr, br, ok) = fixed_bands(mut p, css_delta)
++    if !ok || tr != x.frame_top || br != x.frame_bottom { return .None }
++    if tr.to_u64() + br.to_u64() >= height.to_u64() { return .None }
++    let distance = if shift > 0 { shift.to_u64() } else { (0 - shift).to_u64() }
++    if distance > (height - tr - br).to_u64() { return .None }
++    let dithers = p.host.scroll_dithers()
++    if dithers && (shift % 8 != 0 || height % 8 != 0 || tr % 8 != 0 || br % 8 != 0) { return .None }
++    .Some((shift, tr, br))
++}
++
++/// Publish the latest certified scroll preview for every direct cast. Each
++/// preview is coalesced to the current delta from the base frame named by
++/// raw_id, independent of acks, cadence and previous previews. Nothing is
++/// derived from wheel deltas: only the authoritative page scroll position,
++/// after event cancellation and script scroll handlers, is consulted.
++priv fn cast_previews(mut c: Cdp, mut p: web.Page) {
++    if c.casts.is_empty() || c.frames.is_empty() { return }
++    p.host.enter(p.top)
++    let reconcile = false
++    for i in 0..c.casts.len() {
++        let x: view Cast = c.casts[i]
++        if x.surface.len() != 32 || !x.incremental || x.every != 1 { continue }
++        let base = x.raw_id
++        if base == 0 { continue }
++        match preview_motion(mut p, c, i) {
++            .Some(m) => {
++                let (delta, top, bottom) = m
++                let same = c.casts[i].preview_on && c.casts[i].preview_base == base &&
++                    c.casts[i].preview_delta == delta && c.casts[i].preview_top == top &&
++                    c.casts[i].preview_bottom == bottom
++                if !same { send_preview(mut c, i, delta, top, bottom) }
++            }
++            .None => {
++                // Scroll returned to the base, DOM changed, or the motion is
++                // no longer safe: withdraw the shifted preview. The pending
++                // flag still makes the next authoritative frame complete.
++                if c.casts[i].preview_on {
++                    let top = c.casts[i].frame_top
++                    let bottom = c.casts[i].frame_bottom
++                    send_preview(mut c, i, 0, top, bottom)
++                }
++            }
++        }
++        // A withdrawn preview (or one that ended at the base) still needs an
++        // authoritative Blood.frame to reconcile the compositor.
++        if c.casts[i].preview_pending && !c.casts[i].preview_on { reconcile = true }
++    }
++    if !reconcile { return }
++    // If the page scrolled back to exactly the base marks, cast_tick's canvas
++    // recheck (CAST_LOOK) would otherwise delay that authoritative frame; mark
++    // the next turn due for the casts that need it.
++    let marks = page_marks(mut p)
++    let now = std.perf.now_ns()
++    for i in 0..c.casts.len() {
++        let x: view Cast = c.casts[i]
++        if !x.preview_pending || x.preview_on || x.sent == 0 { continue }
++        if x.marks == marks && now < x.at + CAST_LOOK {
++            c.casts[i].at = 0
++        }
++    }
+ }
+ 
+ /// Convert CSS rows to device rows conservatively upward.
+@@ -521,11 +649,6 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+         let strip_pure = abs_end <= t ||
+             abs_start >= t + height.to_i64() ||
+             (abs_start >= t + top_rows.to_i64() && abs_end <= t + height.to_i64() - bottom_rows.to_i64())
+-        // A clean frame can move on the GPU before the exposed strip is ready.
+-        if c.casts[i].raw_id != 0 && c.casts[i].waiting == 0 && c.casts[i].raw_id == c.casts[i].sent &&
+-           c.casts[i].frame_key == scene && c.casts[i].frame_top == top_rows && c.casts[i].frame_bottom == bottom_rows {
+-            send_preview(mut c, i, shift, top_rows, bottom_rows)
+-        }
+         let sent: u64 = 0
+         if c.casts[i].retained.view_rows(scene, width, height, scale, clip.x, abs_start, count) is .Some(cached) {
+             sent = Replies.frame(c.casts[i].surface, cached, width, height, 0, shift, top_rows, bottom_rows)
+@@ -560,10 +683,19 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     let raster.Bitmap { w, h, px } = match move shot {
+         .Ok(m) => move m
+         .Err(_) => {
++            if c.casts[i].preview_on {
++                let top = c.casts[i].frame_top
++                let bottom = c.casts[i].frame_bottom
++                send_preview(mut c, i, 0, top, bottom)
++            }
+             c.casts[i].scene = 0
+             c.casts[i].frame_key = 0
+             c.casts[i].raw_id = 0
++            c.casts[i].base_y = 0.0
+             c.casts[i].preview_pending = false
++            c.casts[i].preview_on = false
++            c.casts[i].preview_delta = 0
++            c.casts[i].preview_base = 0
+             c.casts[i].prefetch = false
+             c.casts[i].retained.clear()
+             p.host.o.scale = was
+@@ -651,7 +783,11 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     c.casts[i].scene = 0
+     c.casts[i].raw_id = 0
+     c.casts[i].frame_key = 0
++    c.casts[i].base_y = 0.0
+     c.casts[i].preview_pending = false
++    c.casts[i].preview_on = false
++    c.casts[i].preview_delta = 0
++    c.casts[i].preview_base = 0
+     c.casts[i].prefetch = false
+     c.casts[i].retained.clear()
+     let img = image.Image { w, h, pixels: move px }

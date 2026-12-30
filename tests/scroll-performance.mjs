@@ -1,5 +1,5 @@
 // Headless direct-surface scroll performance and shared-pixel correctness.
-// Usage: node tests/scroll-performance.mjs [--require-stationary] [--refresh-rate] [executable]
+// Usage: node tests/scroll-performance.mjs [--require-stationary] [--refresh-rate] [--preview-only] [executable]
 //
 // The surface probe uses Page.startScreencast bloodSurface, reconstructs each
 // frame from Blood.frame metadata plus the changed strip, and checks it against
@@ -7,6 +7,11 @@
 // --require-stationary asserts that the opaque top/bottom-bar fixture actually
 // delivered nonzero scrollTopRows/scrollBottomRows metadata and reused frames;
 // it is intentionally not required by default so the baseline stays compatible.
+// --preview-only runs only the focused compositor scroll-preview check on the
+// plain fixture: it holds the ACK of one direct Blood.frame, verifies certified
+// Blood.scrollPreview events (exact baseFrameId and cumulative scrollRows) for
+// wheel inputs before the next authoritative frame, then releases the ACK and
+// checks that the next authoritative shared mapping reconciles with the base.
 // --refresh-rate runs only the focused screencast cadence check: it uses the
 // normal production engine launch (serve --cdp --port 0, without
 // --disable-frame-rate-limit) so any hidden upstream page-frame cadence limit
@@ -29,7 +34,9 @@ import puppeteer from 'puppeteer-core';
 const cli = process.argv.slice(2);
 const requireStationary = cli.includes('--require-stationary');
 const refreshRateMode = cli.includes('--refresh-rate');
-const positionalArgs = cli.filter(arg => arg !== '--require-stationary' && arg !== '--refresh-rate');
+const previewOnlyMode = cli.includes('--preview-only');
+if (refreshRateMode && previewOnlyMode) throw new Error('--refresh-rate and --preview-only cannot be combined');
+const positionalArgs = cli.filter(arg => arg !== '--require-stationary' && arg !== '--refresh-rate' && arg !== '--preview-only');
 for (const arg of positionalArgs) {
   if (arg.startsWith('--')) throw new Error(`Unknown option: ${arg}`);
 }
@@ -977,6 +984,147 @@ async function runRefreshRateCheck(page, origin) {
   }
 }
 
+async function runPreviewOnlyCheck(page, origin) {
+  console.log(`PREVIEW executable: ${exe}`);
+  const surface = new SharedSurface();
+  const cdp = await page.createCDPSession();
+  const frames = [];
+  const previews = [];
+  const fallbackFrames = [];
+  const pendingAcks = new Set();
+  let ackErrors = 0;
+  let holdNext = true;
+  let heldFrame = null;
+  let nextHeld = null;
+  let heldAcked = false;
+  let nextAcked = false;
+  let stopped = false;
+  function ack(sessionId) {
+    const p = cdp.send('Page.screencastFrameAck', {sessionId})
+      .catch(() => { ackErrors++; })
+      .finally(() => pendingAcks.delete(p));
+    pendingAcks.add(p);
+    return p;
+  }
+  cdp.on('Blood.frame', ev => {
+    const frame = {
+      t: performance.now(),
+      sessionId: Number(ev.sessionId),
+      ...normalizeFrameMeta(ev, HEIGHT),
+    };
+    frames.push(frame);
+    if (stopped) return;
+    if (holdNext && heldFrame === null) {
+      // Explicitly withhold Page.screencastFrameAck for the direct base frame.
+      heldFrame = frame;
+      holdNext = false;
+      return;
+    }
+    if (holdNext && nextHeld === null) {
+      // Also hold the reconciling frame until its mapping has been read.
+      nextHeld = frame;
+      holdNext = false;
+      return;
+    }
+    ack(frame.sessionId);
+  });
+  cdp.on('Page.screencastFrame', ev => {
+    fallbackFrames.push({t: performance.now()});
+    if (!stopped) ack(ev.sessionId);
+  });
+  cdp.on('Blood.scrollPreview', ev => {
+    previews.push({
+      t: performance.now(),
+      baseFrameId: Number(ev.baseFrameId),
+      scrollRows: Number(ev.scrollRows),
+      scrollTopRows: Number(ev.scrollTopRows ?? 0),
+      scrollBottomRows: Number(ev.scrollBottomRows ?? 0),
+    });
+  });
+  async function wheel() {
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: WIDTH / 2, y: HEIGHT / 2, deltaX: 0, deltaY: WHEEL_DELTA,
+    });
+  }
+  async function bounded(promise, ms) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  try {
+    await surface.start();
+    await page.goto(`${origin}/?mode=plain&nonce=${randomBytes(4).toString('hex')}`, {waitUntil: 'load', timeout: 60000});
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await page.evaluate(() => scrollY), 0, 'preview: fixture did not start at scrollY 0');
+    await cdp.send('Page.startScreencast', {
+      format: 'png', maxFramesInFlight: 1, bloodSurface: surface.key,
+      bloodIncremental: true, bloodSnapScroll: true, bloodScrollbars: true,
+    });
+    await waitFor(() => heldFrame !== null || fallbackFrames.length > 0, 10000, 'preview held direct frame');
+    assert.equal(fallbackFrames.length, 0, 'preview: unexpected PNG screencast fallback');
+    assert.ok(heldFrame !== null, 'preview: no direct Blood.frame was emitted to hold');
+    assert.equal(frames.length, 1, 'preview: more than one frame arrived before the base was held');
+    assert.equal(heldFrame.width, WIDTH, `preview: held frame width ${heldFrame.width}`);
+    assert.equal(heldFrame.height, HEIGHT, `preview: held frame height ${heldFrame.height}`);
+    assert.equal(heldFrame.scrollRows, 0, 'preview: initial base frame should not be shifted');
+    assert.equal(previews.length, 0, 'preview: unexpected preview before any wheel input');
+    const baseId = heldFrame.sessionId;
+    assert.ok(Number.isInteger(baseId) && baseId > 0, `preview: bad base frame id ${baseId}`);
+    const basePixels = await surface.read();
+
+    await wheel();
+    await waitFor(() => previews.length >= 1, 8000, 'first Blood.scrollPreview');
+    const firstPreview = previews[0];
+    assert.equal(firstPreview.baseFrameId, baseId, `preview: first baseFrameId ${firstPreview.baseFrameId} != ${baseId}`);
+    assert.equal(firstPreview.scrollRows, WHEEL_DELTA, `preview: first scrollRows ${firstPreview.scrollRows} != ${WHEEL_DELTA}`);
+    assert.equal(firstPreview.scrollTopRows, heldFrame.scrollTopRows, 'preview: first scrollTopRows bands');
+    assert.equal(firstPreview.scrollBottomRows, heldFrame.scrollBottomRows, 'preview: first scrollBottomRows bands');
+    assert.equal(frames.length, 1, 'preview: authoritative frame arrived before the held ACK was released');
+    assert.equal(await page.evaluate(() => scrollY), WHEEL_DELTA, 'preview: first wheel did not scroll the page');
+
+    await wheel();
+    await waitFor(() => previews.length >= 2, 8000, 'second Blood.scrollPreview');
+    const secondPreview = previews[1];
+    assert.equal(secondPreview.baseFrameId, baseId, `preview: second baseFrameId ${secondPreview.baseFrameId} != ${baseId}`);
+    assert.equal(secondPreview.scrollRows, WHEEL_DELTA * 2, `preview: second scrollRows ${secondPreview.scrollRows} != ${WHEEL_DELTA * 2}`);
+    assert.equal(secondPreview.scrollTopRows, heldFrame.scrollTopRows, 'preview: second scrollTopRows bands');
+    assert.equal(secondPreview.scrollBottomRows, heldFrame.scrollBottomRows, 'preview: second scrollBottomRows bands');
+    assert.equal(frames.length, 1, 'preview: authoritative frame arrived before the held ACK was released');
+    assert.equal(await page.evaluate(() => scrollY), WHEEL_DELTA * 2, 'preview: second wheel did not scroll the page');
+
+    // Release the held ACK; the next authoritative Blood.frame must reconcile
+    // the mapping against the base frame it previewed from.
+    holdNext = true;
+    heldAcked = true;
+    await ack(heldFrame.sessionId);
+    await waitFor(() => nextHeld !== null || fallbackFrames.length > 0, 10000, 'reconciling authoritative frame');
+    assert.equal(fallbackFrames.length, 0, 'preview: unexpected PNG screencast fallback after release');
+    assert.ok(nextHeld !== null, 'preview: no authoritative Blood.frame after releasing the held ACK');
+    assert.ok(nextHeld.t >= secondPreview.t, 'preview: authoritative frame arrived before the last preview');
+    assert.ok(nextHeld.sessionId > baseId, `preview: next frame id ${nextHeld.sessionId} did not advance from ${baseId}`);
+    assert.equal(await page.evaluate(() => scrollY), WHEEL_DELTA * 2, 'preview: page position changed after release');
+    const actual = await surface.read();
+    const reconstructed = reconstructFrame(basePixels, actual, nextHeld);
+    compareFrames(reconstructed, actual, 'preview authoritative mapping reconciliation');
+    nextAcked = true;
+    await ack(nextHeld.sessionId);
+    assert.equal(ackErrors, 0, 'preview: frame ACK errors');
+    console.log(`PASS: --preview-only baseFrameId=${baseId}, firstScrollRows=${firstPreview.scrollRows}, secondScrollRows=${secondPreview.scrollRows}, nextFrameId=${nextHeld.sessionId}, nextScrollRows=${nextHeld.scrollRows}`);
+  } finally {
+    stopped = true;
+    if (heldFrame !== null && !heldAcked) { heldAcked = true; ack(heldFrame.sessionId); }
+    if (nextHeld !== null && !nextAcked) { nextAcked = true; ack(nextHeld.sessionId); }
+    try { await bounded(cdp.send('Page.stopScreencast').catch(() => {}), 3000); } catch {}
+    await bounded(Promise.allSettled([...pendingAcks]), 3000);
+    await surface.close();
+    try { await cdp.detach(); } catch {}
+  }
+}
+
 async function main() {
   selfTestReconstruction();
   const originServer = http.createServer((req, res) => {
@@ -998,6 +1146,15 @@ async function main() {
       defaultViewport: {width: WIDTH, height: HEIGHT, deviceScaleFactor: 1},
       protocolTimeout: 120000,
     });
+    if (previewOnlyMode) {
+      perfPage = await browser.newPage();
+      try {
+        await runPreviewOnlyCheck(perfPage, origin);
+      } finally {
+        await perfPage.close();
+      }
+      return;
+    }
     if (refreshRateMode) {
       perfPage = await browser.newPage();
       try {
