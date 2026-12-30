@@ -1,0 +1,258 @@
+diff --git a/pkg/raster/shadow.blood b/pkg/raster/shadow.blood
+index 7fab564..8029511 100644
+--- a/pkg/raster/shadow.blood
++++ b/pkg/raster/shadow.blood
+@@ -116,6 +116,12 @@ priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32,
+ }
+ 
+ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
++    box_shadow_mode(mut c, shape, sigma, color, true)
++}
++
++/// `fast = false` runs the original full-window row scan, so tests can compare both
++/// paths pixel for pixel.
++priv fn box_shadow_mode(mut c: Canvas, shape: Path, sigma: f32, color: base.Color, fast: bool) -> bool {
+     let m = c.m
+     let rs = Radii.default()
+     let r = if path_box(shape) is .Some(rect) { rect } else {
+@@ -146,12 +152,22 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
+         let x = (x0 + i.to_i32()).to_f32()
+         cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
+     }
+-    let row: Vec<f32> = Vec.filled(n, 0.0)
+-    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
+-    let none = no_image()
++    let plain = rs.tl.w == 0.0 && rs.tl.h == 0.0 && rs.tr.w == 0.0 && rs.tr.h == 0.0 &&
++        rs.br.w == 0.0 && rs.br.h == 0.0 && rs.bl.w == 0.0 && rs.bl.h == 0.0
+     c.touch(x0, y0, x1, y1)
+     c.scan.begin(x0, y0, n.to_u32(), (y1 - y0).to_u32())
+     c.scan.need_row()
++    // A path clip masks the shadow. Only columns where that mask has coverage can
++    // change a pixel, so evaluate and composite just those spans instead of the
++    // whole clip box. This is the common rounded-card shadow: the box interior is
++    // transparent in the mask and the visible ring is a small part of the window.
++    if fast && c.half.is_empty() && c.clip.mask != NO_MASK && !c.clip.soft {
++        box_shadow_masked(mut c, k, b, rs, a, z, cols, color, x0, y0, n, stride, plain)
++        return true
++    }
++    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
++    let none = no_image()
++    let row: Vec<f32> = Vec.filled(n, 0.0)
+     for j in 0..c.scan.h {
+         let y = y0 + j.to_i32()
+         let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
+@@ -169,3 +185,84 @@ priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) ->
+     }
+     true
+ }
++
++/// Rows of an analytic box shadow under a path clip mask. Only spans of mask
++/// columns with nonzero alpha are evaluated and painted; multiplying by that
++/// alpha matches `clip_runs` exactly, and zero-coverage pixels were no-ops for
++/// the opaque source-over colour `Canvas.shadow` uses.
++priv fn box_shadow_masked(mut c: Canvas, k: Kernel, b: Box, rs: Radii, a: base.Point, z: base.Point,
++    cols: Vec<f32>, color: base.Color, x0: i32, y0: i32, n: u64, stride: i32, plain: bool) {
++    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
++    let none = no_image()
++    let mi = c.clip.mask
++    let mw = c.masks[mi].m.w.to_u64()
++    let mh = c.masks[mi].m.h.to_i32()
++    let mx = c.masks[mi].m.x
++    let my = c.masks[mi].m.y
++    let row: Vec<f32> = if plain { [] } else { Vec.filled(n, 0.0) }
++    for j in 0..c.scan.h {
++        let y = y0 + j.to_i32()
++        let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
++        if v < 0.001 { continue }
++        let mr = y - my
++        if mr < 0 || mr >= mh { continue }
++        let lo = imax(0, mx - x0)
++        let hi = imin(n.to_i32(), mx + mw.to_i32() - x0)
++        if lo >= hi { continue }
++        let mat = mr.to_u64() * mw
++        let col0 = x0 - mx
++        c.scan.runs.clear()
++        let i = lo
++        while i < hi {
++            while i < hi && c.masks[mi].m.a[mat + (col0 + i).to_u64()] == 0 { i += 1 }
++            if i >= hi { break }
++            let start = i
++            while i < hi && c.masks[mi].m.a[mat + (col0 + i).to_u64()] != 0 { i += 1 }
++            c.scan.runs.push(Run { x0: start.to_u32(), x1: i.to_u32(), v: FROM_COV })
++            if plain {
++                for x in start..i {
++                    let x64 = x.to_u64()
++                    let t = cols[x64] * v
++                    let cov = (t + 0.5).to_u8().to_u32()
++                    let alpha = c.masks[mi].m.a[mat + (col0 + x).to_u64()].to_u32()
++                    c.scan.cov[x64] = mul255(cov, alpha).to_u8()
++                }
++            } else {
++                for x in start..i { row[x.to_u64()] = cols[x.to_u64()] * v }
++            }
++        }
++        if c.scan.runs.len() == 0 { continue }
++        let count = c.scan.runs.len()
++        if !plain {
++            if stride == 1 {
++                // Each column is independent, so a visible span sees the same
++                // operations in the same order as a whole-row wedge.
++                for ri in 0..count {
++                    let r = c.scan.runs[ri]
++                    let origin = x0 + r.x0.to_i32()
++                    wedge(k, mut row[r.x0.to_u64()..r.x1.to_u64()], origin, y, a.x, a.y, c.m.a, c.m.d, rs.tl, stride)
++                    wedge(k, mut row[r.x0.to_u64()..r.x1.to_u64()], origin, y, z.x, a.y, -c.m.a, c.m.d, rs.tr, stride)
++                    wedge(k, mut row[r.x0.to_u64()..r.x1.to_u64()], origin, y, a.x, z.y, c.m.a, -c.m.d, rs.bl, stride)
++                    wedge(k, mut row[r.x0.to_u64()..r.x1.to_u64()], origin, y, z.x, z.y, -c.m.a, -c.m.d, rs.br, stride)
++                }
++            } else {
++                // A sparse corner anchors its samples at the corner's first column;
++                // keep the whole-row call so the interpolation is bit-identical.
++                wedge(k, mut row, x0, y, a.x, a.y, c.m.a, c.m.d, rs.tl, stride)
++                wedge(k, mut row, x0, y, z.x, a.y, -c.m.a, c.m.d, rs.tr, stride)
++                wedge(k, mut row, x0, y, a.x, z.y, c.m.a, -c.m.d, rs.bl, stride)
++                wedge(k, mut row, x0, y, z.x, z.y, -c.m.a, -c.m.d, rs.br, stride)
++            }
++            for ri in 0..count {
++                let r = c.scan.runs[ri]
++                for x in r.x0..r.x1 {
++                    let x64 = x.to_u64()
++                    let cov = (row[x64] + 0.5).to_u8().to_u32()
++                    let alpha = c.masks[mi].m.a[mat + (col0 + x.to_i32()).to_u64()].to_u32()
++                    c.scan.cov[x64] = mul255(cov, alpha).to_u8()
++                }
++            }
++        }
++        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, none, mut c.line)
++    }
++}
+diff --git a/pkg/raster/shadow_fast_tests.blood b/pkg/raster/shadow_fast_tests.blood
+new file mode 100644
+index 0000000..fdd039d
+--- /dev/null
++++ b/pkg/raster/shadow_fast_tests.blood
+@@ -0,0 +1,124 @@
++namespace raster
++
++priv fn sf_rect(x: f32, y: f32, w: f32, h: f32) -> Path {
++    let p = Path.new()
++    p.rect(base.Rect { x, y, w, h })
++    p
++}
++
++priv fn sf_round(x: f32, y: f32, w: f32, h: f32, r: base.Size) -> Path {
++    let p = Path.new()
++    p.round_rect(base.Rect { x, y, w, h }, Radii { tl: r, tr: base.Size { w: r.w * 0.5, h: r.h }, br: r, bl: base.Size { w: r.w, h: r.h * 0.25 } })
++    p
++}
++
++/// Outer rectangle minus inner rectangle as an EvenOdd path clip, like the hole
++/// `paint_outer_shadows` builds for a rounded box. Fractional edges give the
++/// path mask partial coverage too.
++priv fn sf_ring(x: f32, y: f32, w: f32, h: f32) -> Path {
++    let p = Path.new()
++    p.rect(base.Rect { x: 0.0, y: 0.0, w: 73.0, h: 67.0 })
++    p.rect(base.Rect { x, y, w, h })
++    p
++}
++
++priv fn sf_render(shape: Path, sigma: f32, color: base.Color, m: base.Affine, hole: Path, soft: bool, fast: bool) -> Bitmap {
++    let c = Canvas.new(73, 67)
++    c.edit_pixels { mut px =>
++        for i in 0..px.len() {
++            let k = i.to_u32()
++            if i % 4 == 3 { px[i] = 255 } else { px[i] = ((k * 29 + (k / 4) * 17) & 255).to_u8() }
++        }
++    }
++    c.set_transform(m)
++    if soft { c.clip_rect(base.Rect { x: 3.5, y: 2.25, w: 67.25, h: 59.5 }) }
++    if hole.pts.len() > 0 { c.clip_path(hole, .EvenOdd) }
++    if fast { c.shadow(shape, sigma, color) } else {
++        let scale = (c.m.a * c.m.d - c.m.b * c.m.c).abs().sqrt()
++        let s = clamp32(sigma * scale, 0.0, 128.0)
++        if s > 0.0 { let _ = box_shadow_mode(mut c, shape, s, color, false) }
++        else { c.fill(shape, .NonZero, .Solid(color), .SrcOver) }
++    }
++    Canvas.finish(move c)
++}
++
++priv fn sf_same(shape: Path, sigma: f32, color: base.Color, m: base.Affine, hole: Path, soft: bool) {
++    let fast = sf_render(shape.clone(), sigma, color, m, hole.clone(), soft, true)
++    let full = sf_render(shape, sigma, color, m, hole, soft, false)
++    assert fast.px == full.px
++}
++
++test "analytic shadows clipped by a path mask match the full row scan byte for byte" {
++    let colors: Vec<base.Color> = [
++        base.BLACK
++        base.Color { r: 255, g: 0, b: 0, a: 128 }
++        base.Color { r: 20, g: 200, b: 90, a: 77 }
++    ]
++    let hole = sf_ring(12.25, 10.5, 47.75, 44.25)
++    let moved = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.75, f: -0.5 }
++    let scaled = base.Affine { a: 0.5, b: 0.0, c: 0.0, d: 0.5, e: 3.25, f: 1.5 }
++    for color in colors {
++        let plain = sf_rect(10.25, 9.5, 40.75, 31.25)
++        sf_same(plain.clone(), 2.5, color, base.IDENTITY, hole.clone(), false)
++        sf_same(plain.clone(), 2.5, color, moved, hole.clone(), false)
++        sf_same(plain.clone(), 2.5, color, scaled, hole.clone(), false)
++        sf_same(plain.clone(), 2.5, color, base.IDENTITY, hole.clone(), true)
++        let round = sf_round(11.25, 8.5, 43.5, 33.75, base.Size { w: 14.0, h: 10.0 })
++        sf_same(round.clone(), 3.25, color, base.IDENTITY, hole.clone(), false)
++        sf_same(round.clone(), 3.25, color, moved, hole.clone(), false)
++        sf_same(round.clone(), 3.25, color, scaled, hole.clone(), false)
++        // Sparse wide corner with a path mask (corner_stride > 1).
++        sf_same(round.clone(), 16.5, color, base.IDENTITY, hole.clone(), false)
++        sf_same(round.clone(), 16.5, color, moved, hole.clone(), false)
++    }
++}
++
++test "unclipped and soft-clipped analytic shadows match the full row scan byte for byte" {
++    let colors: Vec<base.Color> = [
++        base.BLACK
++        base.Color { r: 10, g: 120, b: 245, a: 160 }
++    ]
++    let none = Path.new()
++    for color in colors {
++        let plain = sf_rect(11.5, 8.25, 39.5, 30.75)
++        sf_same(plain.clone(), 1.5, color, base.IDENTITY, none.clone(), false)
++        sf_same(plain.clone(), 2.5, color, base.IDENTITY, none.clone(), true)
++        sf_same(plain.clone(), 2.5, color, moved_of(), none.clone(), true)
++        let round = sf_round(12.5, 9.25, 40.5, 32.25, base.Size { w: 9.0, h: 6.0 })
++        sf_same(round.clone(), 2.5, color, base.IDENTITY, none.clone(), false)
++        sf_same(round.clone(), 2.5, color, base.IDENTITY, none.clone(), true)
++    }
++}
++
++priv fn moved_of() -> base.Affine {
++    base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.75, f: -0.5 }
++}
++
++test "the masked shadow fast path is selected for a path clip" {
++    let c = Canvas.new(73, 67)
++    c.clip_path(sf_ring(12.25, 10.5, 47.75, 44.25), .EvenOdd)
++    assert c.clip.mask != NO_MASK && !c.clip.soft && c.half.is_empty()
++    assert box_shadow_mode(mut c, sf_rect(10.25, 9.5, 40.75, 31.25), 2.5, base.BLACK, true)
++}
++
++priv fn sf_two(fast: bool) -> Bitmap {
++    let c = Canvas.new(73, 67)
++    c.edit_pixels { mut px =>
++        for i in 0..px.len() {
++            let k = i.to_u32()
++            if i % 4 == 3 { px[i] = 255 } else { px[i] = ((k * 29 + (k / 4) * 17) & 255).to_u8() }
++        }
++    }
++    c.clip_path(sf_ring(12.25, 10.5, 47.75, 44.25), .EvenOdd)
++    let second = Path.new()
++    second.rect(base.Rect { x: 5.5, y: 4.25, w: 62.5, h: 58.25 })
++    c.clip_path(second, .NonZero)
++    let shape = sf_round(11.25, 8.5, 43.5, 33.75, base.Size { w: 14.0, h: 10.0 })
++    if fast { c.shadow(shape, 3.25, base.Color { r: 255, g: 0, b: 0, a: 128 }) }
++    else { let _ = box_shadow_mode(mut c, shape, 3.25, base.Color { r: 255, g: 0, b: 0, a: 128 }, false) }
++    Canvas.finish(move c)
++}
++
++test "analytic shadows under a second path clip match the full row scan" {
++    assert sf_two(true).px == sf_two(false).px
++}

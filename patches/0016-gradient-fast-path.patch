@@ -1,0 +1,145 @@
+diff --git a/pkg/raster/gradient_fast_tests.blood b/pkg/raster/gradient_fast_tests.blood
+new file mode 100644
+index 0000000..0e6397e
+--- /dev/null
++++ b/pkg/raster/gradient_fast_tests.blood
+@@ -0,0 +1,89 @@
++namespace raster
++
++priv fn gf_box(w: f32, h: f32) -> Path {
++    let p = Path.new()
++    p.rect(base.Rect { x: 0.0, y: 0.0, w, h })
++    p
++}
++
++priv fn gf_linear(from: base.Point, to: base.Point, stops: Vec<Stop>, spread: Spread, straight: bool) -> Source {
++    .Linear { from, to, stops: stops.clone(), spread, straight }
++}
++
++priv fn gf_compare(src: Source, m: base.Affine) {
++    let s = shader(src, m)
++    for x in [0i32, 3, 7, 13] {
++        for y in [0i32, 1, 2, 7, 19] {
++            for n in [0u64, 1, 7, 8, 9, 15, 16, 31, 71] {
++                let fast: [u8; 512] = [0xAA; 512]
++                let full: [u8; 512] = [0xAA; 512]
++                shade_row_mode(s, x, y, n, mut fast, true)
++                shade_row_mode(s, x, y, n, mut full, false)
++                assert fast == full
++            }
++        }
++    }
++}
++
++test "vertical linear gradient rows match the original shader byte for byte" {
++    let red = base.Color { r: 255, g: 0, b: 0, a: 255 }
++    let clear = base.Color { r: 0, g: 0, b: 0, a: 0 }
++    let blue = base.Color { r: 0, g: 0, b: 255, a: 128 }
++    let stops: Vec<Stop> = [
++        Stop { at: 0.0, color: red }
++        Stop { at: 0.4, color: clear }
++        Stop { at: 1.0, color: blue }
++    ]
++    let from = base.Point { x: 20.5, y: 2.25 }
++    let to = base.Point { x: 20.5, y: 47.75 }
++    for spread in [Spread.Pad, Spread.Repeat, Spread.Reflect] {
++        for straight in [false, true] {
++            gf_compare(gf_linear(from, to, stops.clone(), spread, straight), base.IDENTITY)
++            gf_compare(gf_linear(from, to, stops.clone(), spread, straight), base.Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 5.0, f: -3.0 })
++        }
++    }
++}
++
++test "horizontal linear gradients and other paint kinds keep the original row loop" {
++    let stops: Vec<Stop> = [Stop { at: 0.0, color: base.BLACK }, Stop { at: 1.0, color: base.WHITE }]
++    let horizontal = base.Point { x: 2.5, y: 20.0 }
++    let horizontal_to = base.Point { x: 60.0, y: 20.0 }
++    gf_compare(gf_linear(horizontal, horizontal_to, stops.clone(), .Pad, false), base.IDENTITY)
++    let radial: Source = .Radial {
++        c0: base.Point { x: 30.0, y: 30.0 }, r0: 0.0,
++        c1: base.Point { x: 30.0, y: 30.0 }, r1: 25.0,
++        stops, spread: .Pad, map: base.IDENTITY
++    }
++    gf_compare(radial, base.IDENTITY)
++}
++
++priv fn gf_expected(w: u32, h: u32, src: Source) -> Bitmap {
++    let s = shader(src, base.IDENTITY)
++    let b = Bitmap.new(w, h)
++    let line: Vec<u8> = Vec.filled((w.to_u64() + 16) * 4, 0)
++    for y in 0..h {
++        shade_row_mode(s, 0, y.to_i32(), w.to_u64(), mut line, false)
++        over_row(mut row_of(mut b, 0, 0, 0, w.to_i32(), y.to_i32()), line[0..w.to_u64() * 4])
++    }
++    b
++}
++
++test "a filled vertical gradient matches reference row shading pixel for pixel" {
++    let w = 67u32
++    let h = 37u32
++    let cases: Vec<Source> = [
++        gf_linear(base.Point { x: 0.0, y: 0.0 }, base.Point { x: 0.0, y: h.to_f32() },
++            [Stop { at: 0.0, color: base.Color { r: 255, g: 0, b: 0, a: 255 } }, Stop { at: 1.0, color: base.Color { r: 0, g: 0, b: 255, a: 64 } }], .Pad, false),
++        gf_linear(base.Point { x: 0.0, y: 5.5 }, base.Point { x: 0.0, y: 19.25 },
++            [Stop { at: 0.0, color: base.Color { r: 0, g: 0, b: 0, a: 0 } }, Stop { at: 0.5, color: base.Color { r: 40, g: 200, b: 80, a: 180 } }, Stop { at: 1.0, color: base.Color { r: 0, g: 0, b: 0, a: 0 } }], .Repeat, false),
++        gf_linear(base.Point { x: 3.0, y: 0.0 }, base.Point { x: 3.0, y: 15.0 },
++            [Stop { at: 0.0, color: base.BLACK }, Stop { at: 1.0, color: base.WHITE }], .Reflect, true)
++    ]
++    for src in cases {
++        let c = Canvas.new(w, h)
++        c.fill(gf_box(w.to_f32(), h.to_f32()), .NonZero, src.clone(), .SrcOver)
++        let got = Canvas.finish(move c)
++        let want = gf_expected(w, h, src)
++        assert got.px == want.px
++    }
++}
+diff --git a/pkg/raster/shade.blood b/pkg/raster/shade.blood
+index 8783889..4367157 100644
+--- a/pkg/raster/shade.blood
++++ b/pkg/raster/shade.blood
+@@ -147,6 +147,12 @@ priv fn with_stops(move s: Shader, stops: Vec<Stop>) -> Shader {
+ /// Writes device pixels `x..` of row `y` into `out`, which holds whole pixels and has room for
+ /// a multiple of eight.
+ fn shade_row(s: Shader, x: i32, y: i32, n: u64, mut out: [u8]) {
++    shade_row_mode(s, x, y, n, mut out, true)
++}
++
++/// `fast = false` runs the original per-chunk loop, so tests can compare both
++/// paths byte for byte.
++priv fn shade_row_mode(s: Shader, x: i32, y: i32, n: u64, mut out: [u8], fast: bool) {
+     // At the pixel's centre.
+     let px = x.to_f32() + 0.5
+     let py = y.to_f32() + 0.5
+@@ -156,6 +162,32 @@ fn shade_row(s: Shader, x: i32, y: i32, n: u64, mut out: [u8]) {
+     let sx = step * splat8(s.inv.a)
+     let sy = step * splat8(s.inv.b)
+     let dith = dither8(x.to_u32(), y.to_u32())
++    // A linear gradient that depends only on y has the same value at every
++    // pixel of this run. Its eight dithered pixels repeat every eight columns,
++    // so evaluate them once and copy the block.
++    if fast && s.kind is .Linear && s.inv.a == 0.0 {
++        let vx = splat8(gx + 0.0 * s.inv.a) + sx
++        let t = match s.spread {
++            .Pad => vx
++            .Repeat => fract8(vx)
++            .Reflect => {
++                let u = vx - splat8(1.0)
++                let w = u - splat8(2.0) * floor8(u * splat8(0.5)) - splat8(1.0)
++                vmax(w, splat8(0.0) - w)
++            }
++        }
++        let block: [u8; 32] = [0; 32]
++        let near: u64 = 0
++        store_grad(s, t, dith, mut near, mut block, 0)
++        let v = std.simd.u32x8.load(block, 0)
++        let total = (n + 7) / 8 * 8
++        let at: u64 = 0
++        while at < total {
++            std.simd.u32x8.store(v, mut out, at * 4)
++            at += 8
++        }
++        return
++    }
+     let at: u64 = 0
+     let near: u64 = 0
+     while at < n {
