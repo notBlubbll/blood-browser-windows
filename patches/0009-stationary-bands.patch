@@ -1,9 +1,9 @@
 diff --git a/pkg/engine/web/scroll_fixed.blood b/pkg/engine/web/scroll_fixed.blood
 new file mode 100644
-index 0000000..7e101db
+index 0000000..d5de6ae
 --- /dev/null
 +++ b/pkg/engine/web/scroll_fixed.blood
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,579 @@
 +/// Stationary fixed/sticky rows for direct (row-shifting) scroll reuse.
 +namespace web
 +
@@ -33,22 +33,24 @@ index 0000000..7e101db
 +/// rounded, partially covering, non-integer, non-device-aligned, overlapping
 +/// or transitioning fixed/sticky boxes all return `(-1, -1)`.
 +pub fn Host.scroll_fixed_bands(mut h: Host, delta: i32) -> (i32, i32) {
-+    h.ensure_layout()
-+    if !h.view.tree.boxes.is_empty() { h.view.tree.repin(h.view.scroll) }
-+    let t: view layout.Tree = h.view.tree
-+    let st: view css.Styles = h.view.styles
-+    if t.boxes.is_empty() { return (0, 0) }
-+    let any_fixed = false
-+    for b in 0u32..t.boxes.len().to_u32() {
-+        let id = t.boxes[b].style
-+        if id >= st.pool.len() { continue }
-+        let s: view css.ComputedStyle = st.pool[id]
-+        if s.position is .Fixed | .Sticky { any_fixed = true; break }
-+    }
-+    if !any_fixed { return (0, 0) }
++    // A current tree without pins cannot need stationary rows. This is the
++    // common scroll path: skip ensure_layout, repin and every tree scan.
++    let clean = h.view.parent == NO_SLOT && !h.view.layout_dirty && !h.view.sheets_dirty &&
++        h.view.styled && !h.view.phone_dirty && h.cssom.anims.is_empty() &&
++        h.view.styles.version == h.doc.version && h.view.tree.version == h.doc.version
++    if clean && h.view.tree.pins.is_empty() { return (0, 0) }
++    if !clean { h.ensure_layout() }
++    if h.view.tree.boxes.is_empty() { return (0, 0) }
 +    // A fixed/sticky box without a pin is positioned in transformed or
 +    // otherwise content-relative geometry and translates with the page.
-+    if t.pins.is_empty() { return (0, 0) }
++    // Testing pins first avoids the O(boxes) style scan on unpinned pages.
++    if h.view.tree.pins.is_empty() { return (0, 0) }
++    if !any_fixed_or_sticky(h.view.tree, h.view.styles) { return (0, 0) }
++    // Reapply pins at the current viewport only once the tree is known to
++    // have fixed/sticky boxes.
++    h.view.tree.repin(h.view.scroll)
++    let t: view layout.Tree = h.view.tree
++    let st: view css.Styles = h.view.styles
 +    if delta == 0 { return (-1, -1) }
 +    if h.view.phone.is_some() { return (-1, -1) }
 +    let (shown, _zoom) = h.shown_size()
@@ -68,8 +70,8 @@ index 0000000..7e101db
 +    let old_y = scroll_y - delta.to_f32()
 +    if !scroll_x.is_finite() || !scroll_y.is_finite() || !old_y.is_finite() { return (-1, -1) }
 +    if scroll_y < 0.0 || old_y < 0.0 { return (-1, -1) }
-+    let pinned: Vec<u32> = []
-+    for i in 0..t.pins.len() { pinned.push(t.pins[i].box) }
++    let pinned: Set<u32> = Set.new()
++    for i in 0..t.pins.len() { pinned.insert(t.pins[i].box) }
 +    let stationaries: Vec<FixedBand> = []
 +    let old_vp = base.Point { x: scroll_x, y: old_y }
 +    let new_vp = base.Point { x: scroll_x, y: scroll_y }
@@ -117,10 +119,26 @@ index 0000000..7e101db
 +        }
 +    }
 +    if stationaries.is_empty() { return (0, 0) }
-+    // Classic desktop scrollbars reserve layout space outside the page's
-+    // initial containing block; fixed edges then do not coincide with the
-+    // bitmap's right/bottom edges. Overlay scrollbars do not reserve space.
-+    if h.bar_width > 0.0 && !h.bar_overlay && h.view.parent == NO_SLOT { return (-1, -1) }
++    // Fixed and sticky boxes live inside the viewport's client box. A classic
++    // desktop scrollbar (or CSS scrollbar-gutter) reserves columns outside it;
++    // those columns are reusable only when the canvas paints a flat colour
++    // there and no scrolling content reaches them.
++    let layout_w = t.boxes[0].w
++    if width > layout_w + FIXED_EPS && !(h.bar_width > 0.0 && !h.bar_overlay && h.view.parent == NO_SLOT) {
++        return (-1, -1)
++    }
++    let edges = t.boxes[0].scroll_edges()
++    let inner_right = std.f32.max(layout_w - edges.r, 0.0)
++    if inner_right <= 0.0 { return (-1, -1) }
++    let exterior = edges.l > FIXED_EPS || inner_right < width - FIXED_EPS
++    if exterior {
++        // A left gutter (scrollbar-gutter: both-edges / RTL) is not modeled.
++        if edges.l > FIXED_EPS { return (-1, -1) }
++        if scroll_x != 0.0 { return (-1, -1) }
++        if !gutter_stationary(h, t, st, inner_right) { return (-1, -1) }
++    }
++    let need_w = std.f32.min(inner_right, width)
++    if !device_edge_covers(need_w, scale) { return (-1, -1) }
 +    if t.spliced { return (-1, -1) }
 +    if st.motion != 0 { return (-1, -1) }
 +    if h.view.selected_range.is_some() || h.dom.selection.range.is_some() { return (-1, -1) }
@@ -189,13 +207,13 @@ index 0000000..7e101db
 +    }
 +    if top <= 0 && bottom <= 0 { return (0, 0) }
 +    if top + bottom >= rows { return (-1, -1) }
-+    // Every reserved row must be covered across the full viewport width by
-+    // stationary opaque boxes.
++    // Every reserved row must be covered across the fixed containing width by
++    // stationary opaque boxes. Any exterior gutter was proven stationary above.
 +    for r in 0..top {
-+        if !row_covered(bands, r, width) { return (-1, -1) }
++        if !row_covered(bands, r, need_w) { return (-1, -1) }
 +    }
 +    for r in rows - bottom..rows {
-+        if !row_covered(bands, r, width) { return (-1, -1) }
++        if !row_covered(bands, r, need_w) { return (-1, -1) }
 +    }
 +    // The scroll must fit in the content rows between the bands and land on
 +    // whole device rows.
@@ -205,15 +223,82 @@ index 0000000..7e101db
 +    if !device_aligned(height, scale) || !device_aligned(top.to_f32(), scale) ||
 +       !device_aligned(bottom.to_f32(), scale) || !device_aligned(delta.to_f32(), scale) ||
 +       !device_aligned(scroll_y, scale) || !device_aligned(old_y, scale) { return (-1, -1) }
-+    if !bands_clear_of_content(t, st, stationaries, top, bottom, rows, width, scroll_x, scroll_y, delta) {
++    if !bands_clear_of_content(t, st, stationaries, top, bottom, rows, width, scroll_x, scroll_y, delta,
++        exterior, inner_right) {
 +        return (-1, -1)
 +    }
 +    (top, bottom)
 +}
 +
++/// Whether any box uses a fixed or sticky position.
++priv fn any_fixed_or_sticky(t: view layout.Tree, st: view css.Styles) -> bool {
++    for b in 0u32..t.boxes.len().to_u32() {
++        let id = t.boxes[b].style
++        if id >= st.pool.len() { continue }
++        let s: view css.ComputedStyle = st.pool[id]
++        if s.position is .Fixed | .Sticky { return true }
++    }
++    false
++}
++
++/// Whether the canvas background paints any image layer. The canvas covers
++/// the whole output bitmap, so a gradient or picture there can scroll inside
++/// a gutter outside the layout viewport.
++priv fn canvas_paints_layers(h: Host, t: view layout.Tree, st: view css.Styles) -> bool {
++    if h.doc.root.ix >= h.doc.nodes.len() { return true }
++    let html = h.doc.nodes[h.doc.root.ix].first
++    while html.is_some() && !(h.doc.nodes[html.ix].kind is .Element) { html = h.doc.nodes[html.ix].next }
++    if html.is_none() || html.ix >= t.of_node.len() { return true }
++    let hb = t.of_node[html.ix]
++    if hb == 0 || hb >= t.boxes.len() { return true }
++    let hid = t.boxes[hb].style
++    if hid >= st.pool.len() { return true }
++    let hs: view css.ComputedStyle = st.pool[hid]
++    let bb = layout.NONE
++    if h.doc.is_element(html, base.atom.HTML) {
++        let c = h.doc.nodes[html.ix].first
++        while c.is_some() && !h.doc.is_element(c, base.atom.BODY) { c = h.doc.nodes[c.ix].next }
++        if c.is_some() && c.ix < t.of_node.len() {
++            bb = t.of_node[c.ix]
++            if bb == 0 || bb >= t.boxes.len() { bb = layout.NONE }
++        }
++    }
++    let canvas = if canvas_has_background(hs) || bb == layout.NONE { hid } else { t.boxes[bb].style }
++    if canvas >= st.pool.len() { return true }
++    let s: view css.ComputedStyle = st.pool[canvas]
++    for l in s.bg_layers { if !(l.image is .None) { return true } }
++    false
++}
++
++priv fn canvas_has_background(s: view css.ComputedStyle) -> bool {
++    if s.background.a != 0 { return true }
++    for l in s.bg_layers { if !(l.image is .None) { return true } }
++    false
++}
++
++/// Whether the columns right of the fixed containing box are stationary: the
++/// canvas is a flat colour there (no image layers) and no content overflows
++/// the viewport's client box into it. Extra ink reaches are checked together
++/// with the positioned-box scan in `bands_clear_of_content`.
++priv fn gutter_stationary(h: Host, t: view layout.Tree, st: view css.Styles, inner_right: f32) -> bool {
++    if inner_right <= 0.0 { return false }
++    if canvas_paints_layers(h, t, st) { return false }
++    if t.boxes[0].scroll_w > inner_right + FIXED_EPS { return false }
++    true
++}
++
 +priv fn device_aligned(v: f32, scale: f32) -> bool {
 +    let d = v * scale
 +    (d - d.round()).abs() <= FIXED_EPS
++}
++
++/// Paint snaps box edges to whole device pixels with `floor(d + 0.5)`.
++/// Whether an opaque edge at `v` CSS px still covers every device column
++/// before it. This is a coverage check, not a rounding of the edge.
++priv fn device_edge_covers(v: f32, scale: f32) -> bool {
++    let d = v * scale
++    let snapped = (d + 0.5).floor()
++    snapped >= d - FIXED_EPS
 +}
 +
 +/// A box is in the viewport, allowing for ink outside its border box.
@@ -374,19 +459,19 @@ index 0000000..7e101db
 +    std.f32.max(std.f32.min(v, hi), lo)
 +}
 +
-+priv fn pin_ancestor(t: view layout.Tree, b: u32, pinned: Vec<u32>) -> bool {
++priv fn pin_ancestor(t: view layout.Tree, b: u32, pinned: Set<u32>) -> bool {
 +    let at = t.boxes[b].parent
 +    let steps: u64 = 0
 +    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
 +        steps += 1
-+        for x in pinned { if x == at { return true } }
++        if pinned.contains(at) { return true }
 +        at = t.boxes[at].parent
 +    }
 +    false
 +}
 +
-+/// Whether a row across the full viewport width is covered by the given
-+/// clipped stationary rectangles.
++/// Whether a row across the required width is covered by the given clipped
++/// stationary rectangles.
 +priv fn row_covered(bands: Vec<FixedBand>, row: i32, width: f32) -> bool {
 +    let y = row.to_f32()
 +    let reach: f32 = 0.0
@@ -408,13 +493,20 @@ index 0000000..7e101db
 +
 +/// Whether any non-stationary positioned box that can paint above a
 +/// stationary box crosses either band at the old or new scroll position.
++/// One ancestor walk per box gives both its stacking level and whether it is
++/// part of a stationary band; boxes below every stationary level need no
++/// rectangle at all. When a gutter was accepted, extra ink (shadows, filters,
++/// outlines, text shadows) and transforms that could reach it are refused.
 +priv fn bands_clear_of_content(t: view layout.Tree, st: view css.Styles, stationaries: Vec<FixedBand>,
-+    top: i32, bottom: i32, rows: i32, width: f32, scroll_x: f32, scroll_y: f32, delta: i32) -> bool {
++    top: i32, bottom: i32, rows: i32, width: f32, scroll_x: f32, scroll_y: f32, delta: i32,
++    exterior: bool, gutter_right: f32) -> bool {
++    let stationary: Set<u32> = Set.new()
 +    let min_level: i32 = 1000000000
 +    for i in 0..stationaries.len() {
 +        let b = stationaries[i].box
-+        if stationary_negative_stack(t, st, b) { return false }
-+        let lv = positioned_level(t, st, b)
++        stationary.insert(b)
++        let (negative, lv) = stationary_stack(t, st, b)
++        if negative { return false }
 +        if lv < min_level { min_level = lv }
 +    }
 +    let top_f = top.to_f32()
@@ -423,11 +515,21 @@ index 0000000..7e101db
 +        let id = t.boxes[b].style
 +        if id >= st.pool.len() { continue }
 +        let s: view css.ComputedStyle = st.pool[id]
++        if exterior {
++            if !s.transform.is_empty() { return false }
++            let reach = fixed_ink_reach(st, s)
++            if reach > 0.0 {
++                let pr = t.page_rect(b)
++                if pr.x - scroll_x + pr.w + reach > gutter_right + FIXED_EPS { return false }
++            }
++        }
 +        let item = !(s.position is .Static) || !s.transform.is_empty() || !(s.opacity >= 1.0) ||
 +            !s.filters.is_empty() || !s.backdrop_filters.is_empty() || !s.clip_path.is_empty() ||
 +            s.blend != 0 || s.isolate || s.will_change_stacking
 +        if !item { continue }
-+        if in_stationary(t, b, stationaries) { continue }
++        let (level, inside) = level_and_in(t, st, b, stationary)
++        if inside { continue }
++        if level < min_level { continue }
 +        let pr = t.page_rect(b)
 +        let r = base.Rect { x: pr.x - scroll_x, y: pr.y - scroll_y, w: pr.w, h: pr.h }
 +        if r.w <= 0.0 || r.h <= 0.0 { continue }
@@ -435,17 +537,21 @@ index 0000000..7e101db
 +        let cross_new = r.x < width && r.right() > 0.0 && (r.y < top_f && r.bottom() > 0.0 || r.y < rows.to_f32() && r.bottom() > bottom_f)
 +        let cross_old = old.x < width && old.right() > 0.0 && (old.y < top_f && old.bottom() > 0.0 || old.y < rows.to_f32() && old.bottom() > bottom_f)
 +        if !cross_new && !cross_old { continue }
-+        if positioned_level(t, st, b) >= min_level { return false }
++        return false
 +    }
 +    true
 +}
 +
-+priv fn positioned_level(t: view layout.Tree, st: view css.Styles, b: u32) -> i32 {
++/// The highest z-index of a positioned ancestor (including `b`) and whether
++/// any box on that chain is in the stationary set.
++priv fn level_and_in(t: view layout.Tree, st: view css.Styles, b: u32, stationary: Set<u32>) -> (i32, bool) {
 +    let level: i32 = 0
++    let inside = false
 +    let at = b
 +    let steps: u64 = 0
 +    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
 +        steps += 1
++        if stationary.contains(at) { inside = true }
 +        let id = t.boxes[at].style
 +        if id < st.pool.len() {
 +            let s: view css.ComputedStyle = st.pool[id]
@@ -453,10 +559,14 @@ index 0000000..7e101db
 +        }
 +        at = t.boxes[at].parent
 +    }
-+    level
++    (level, inside)
 +}
 +
-+priv fn stationary_negative_stack(t: view layout.Tree, st: view css.Styles, b: u32) -> bool {
++/// Whether the positioned ancestor chain (including `b`) has a negative
++/// z-index, and its highest z-index.
++priv fn stationary_stack(t: view layout.Tree, st: view css.Styles, b: u32) -> (bool, i32) {
++    let level: i32 = 0
++    let negative = false
 +    let at = b
 +    let steps: u64 = 0
 +    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
@@ -464,22 +574,12 @@ index 0000000..7e101db
 +        let id = t.boxes[at].style
 +        if id < st.pool.len() {
 +            let s: view css.ComputedStyle = st.pool[id]
-+            if !(s.position is .Static) && s.z_index is .Some(z) && z < 0 { return true }
++            if !(s.position is .Static) && s.z_index is .Some(z) {
++                if z < 0 { negative = true }
++                if z > level { level = z }
++            }
 +        }
 +        at = t.boxes[at].parent
 +    }
-+    false
-+}
-+
-+priv fn in_stationary(t: view layout.Tree, b: u32, stationaries: Vec<FixedBand>) -> bool {
-+    let at = b
-+    let steps: u64 = 0
-+    while at != layout.NONE && at != 0 && steps <= t.boxes.len() {
-+        steps += 1
-+        for i in 0..stationaries.len() {
-+            if stationaries[i].box == at { return true }
-+        }
-+        at = t.boxes[at].parent
-+    }
-+    false
++    (negative, level)
 +}
