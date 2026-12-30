@@ -1,0 +1,405 @@
+diff --git a/packaging/windows/cdp_socket.c b/packaging/windows/cdp_socket.c
+index 4e68cf4..476fe89 100644
+--- a/packaging/windows/cdp_socket.c
++++ b/packaging/windows/cdp_socket.c
+@@ -25,6 +25,13 @@
+ // The mapping is owned by the host. A failed transfer falls back to CDP PNG.
+ // Result: first changed row in the high word, row count in the low word.
+ // Zero means the mapping failed; UINT64_MAX means identical pixels.
++//
++// Compare mode 2 asks for a verified row shift: `pixels` is a complete frame.
++// The mapping is shifted and only the exposed strip is copied when the
++// stationary rows and every reused moving row match the new frame byte for
++// byte. Bit 63 of the result is set only then; otherwise the whole mapping is
++// replaced and a full update is reported. Compare modes 0 and 1 are unchanged.
++#define BB_FRAME_VERIFIED (1ull << 63)
+ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+                           const unsigned char *pixels, uint64_t size,
+                           unsigned w, unsigned h, int compare, int shift,
+@@ -37,7 +44,9 @@ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+     const unsigned rows = shift < 0 ? (unsigned)-shift : (unsigned)shift;
+     const unsigned moving = h - top - bottom;
+     if (rows > moving) return 0;
+-    if (size != (rows ? rows * stride : total)) return 0;
++    const int verify = compare == 2;
++    if (verify && !rows) return 0;
++    if (size != ((verify || !rows) ? total : (size_t)rows * stride)) return 0;
+     char name[64] = "Local\\BloodFrame-";
+     for (unsigned i = 0; i < 32; ++i) {
+         unsigned char c = key[i];
+@@ -50,7 +59,41 @@ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+     uint64_t result = 0;
+     if (view) {
+         unsigned first = 0, end = h;
+-        if (rows) {
++        if (verify) {
++            // Stationary rows stay put; moving rows must equal the previous
++            // frame one shift away. Every byte is compared before the mapping
++            // changes, so a changed boundary pixel or unexpected content falls
++            // back to a complete update instead of exposing stale rows.
++            const unsigned hi = h - bottom;
++            const size_t gone = (size_t)(hi - top - rows) * stride;
++            int exact = 1;
++            if (top && memcmp(view, pixels, (size_t)top * stride) != 0) exact = 0;
++            if (exact && bottom && memcmp(view + (size_t)hi * stride, pixels + (size_t)hi * stride,
++                                           (size_t)bottom * stride) != 0) exact = 0;
++            if (exact && gone) {
++                if (shift > 0) {
++                    if (memcmp(view + (size_t)(top + rows) * stride, pixels + (size_t)top * stride, gone) != 0) exact = 0;
++                } else {
++                    if (memcmp(view + (size_t)top * stride, pixels + (size_t)(top + rows) * stride, gone) != 0) exact = 0;
++                }
++            }
++            if (exact) {
++                if (shift > 0) {
++                    if (gone) memmove(view + (size_t)top * stride, view + (size_t)(top + rows) * stride, gone);
++                    first = hi - rows;
++                    end = hi;
++                } else {
++                    if (gone) memmove(view + (size_t)(top + rows) * stride, view + (size_t)top * stride, gone);
++                    first = top;
++                    end = top + rows;
++                }
++                memcpy(view + (size_t)first * stride, pixels + (size_t)first * stride, (size_t)rows * stride);
++                result = BB_FRAME_VERIFIED | ((uint64_t)first << 32) | (uint64_t)rows;
++            } else {
++                memcpy(view, pixels, total);
++                result = (uint64_t)h;
++            }
++        } else if (rows) {
+             // The mapping always holds a complete recovery frame. Only
+             // the exposed strip crossed the paint/transport boundary.
+             // Moving rows are [top, h-bottom); stationary bands stay put.
+@@ -76,7 +119,7 @@ uint64_t __cdecl bb_frame(const unsigned char *key, uint64_t len,
+             }
+             if (end > first) memcpy(view + first * stride, pixels + first * stride, (end-first) * stride);
+         }
+-        result = end > first ? ((uint64_t)first << 32) | (end - first) : UINT64_MAX;
++        if (!verify) result = end > first ? ((uint64_t)first << 32) | (end - first) : UINT64_MAX;
+         UnmapViewOfFile(view);
+     }
+     CloseHandle(mapping);
+diff --git a/pkg/app/cdp_fractional_tests.blood b/pkg/app/cdp_fractional_tests.blood
+new file mode 100644
+index 0000000..660c312
+--- /dev/null
++++ b/pkg/app/cdp_fractional_tests.blood
+@@ -0,0 +1,46 @@
++namespace app
++
++test "verified frame replies carry the status bit and strip span separately" {
++    let span: u64 = (72u64 << 32) | 25u64
++    let (rows, verified) = decode_frame_reply(span)
++    assert !verified && rows == span
++    let marked = span | FRAME_VERIFIED
++    let (rows2, verified2) = decode_frame_reply(marked)
++    assert verified2 && rows2 == span
++    let (rows3, verified3) = decode_frame_reply(709)
++    assert !verified3 && rows3 == 709
++    assert FRAME_VERIFY == 2
++}
++
++test "fractional candidate bands follow paint snap and the snapped bitmap bottom" {
++    let scale: f32 = 101.0 / 96.0
++    // 68 CSS -> floor(71.5417 + 0.5) = 72 top rows.
++    // 674 - 44 = 630 CSS -> floor(662.8125 + 0.5) = 663; 709 - 663 = 46 bottom rows.
++    let (top, bottom, ok) = device_bands(68, 44, 674.0, 709, scale)
++    assert ok && top == 72 && bottom == 46
++    // A ceil-sized 710-row bitmap would include the unpainted trailing row.
++    let (top2, bottom2, ok2) = device_bands(68, 44, 674.0, 710, scale)
++    assert ok2 && top2 == 72 && bottom2 == 47
++    // At 96 DPI the snapped height is the exact height.
++    let (top3, bottom3, ok3) = device_bands(68, 44, 674.0, 674, 1.0)
++    assert ok3 && top3 == 68 && bottom3 == 44
++    // One-sided bands and invalid geometry stay conservative.
++    let (top4, bottom4, ok4) = device_bands(68, 0, 674.0, 709, scale)
++    assert ok4 && top4 == 72 && bottom4 == 0
++    let (top5, bottom5, ok5) = device_bands(0, 44, 674.0, 709, scale)
++    assert ok5 && top5 == 0 && bottom5 == 46
++    let (_, _, ok6) = device_bands(400, 400, 674.0, 709, scale)
++    assert !ok6
++    let (_, _, ok7) = device_bands(68, 44, 674.0, 0, scale)
++    assert !ok7
++}
++
++test "paint edge snapping matches the probe values at 101 DPI" {
++    let scale: f32 = 101.0 / 96.0
++    assert snapped_edge(0.0, scale) == 0
++    assert snapped_edge(36.0, scale) == 38
++    assert snapped_edge(68.0, scale) == 72
++    assert snapped_edge(630.0, scale) == 663
++    assert snapped_edge(674.0, scale) == 709
++    assert snapped_edge(674.0, -1.0) == 0
++}
+diff --git a/pkg/app/cdp_screencast.blood b/pkg/app/cdp_screencast.blood
+index 8ceac25..a6d33b3 100644
+--- a/pkg/app/cdp_screencast.blood
++++ b/pkg/app/cdp_screencast.blood
+@@ -316,7 +316,10 @@ priv fn preview_motion(mut p: web.Page, c: Cdp, i: u64) -> Option<(i32, u32, u32
+     if x.snap_scroll { y = y.round() }
+     if !y.is_finite() || y < 0.0 || y >= 1048576.0 || y != y.round() { return .None }
+     let clip = base.Rect { x: p.host.view.scroll.x, y: if x.snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
+-    let (width, height) = shot_size(clip, scale)
++    // Match cast_one's direct-frame height. Only exact whole-device-row bands from
++    // fixed_bands below can drive a preview; unverified fractional candidate bands
++    // are never used here.
++    let (width, height, _) = frame_size(clip, scale, x.snap_scroll)
+     if width == 0 || height == 0 || width > 4096 || height > 4096 { return .None }
+     if width != x.last_w || height != x.last_h || scale != x.scale ||
+        clip.x != x.origin_x || clip.w != x.origin_w { return .None }
+@@ -397,6 +400,66 @@ priv fn css_rows(rows: i32, scale: f32) -> u32 {
+     std.f32.ceil(rows.to_f32() * scale - 0.01).to_u32()
+ }
+ 
++/// Bit 63 of a bb_frame reply set by compare mode 2 when every reused row was
++/// verified byte for byte against the newly painted full frame.
++priv const FRAME_VERIFIED: u64 = 0x8000_0000_0000_0000
++/// bb_frame compare mode that verifies a full frame before shifting the mapping.
++priv const FRAME_VERIFY: i32 = 2
++
++/// Decode a bb_frame reply into (frame span, verified).
++priv fn decode_frame_reply(raw: u64) -> (u64, bool) {
++    if (raw & FRAME_VERIFIED) != 0 { return (raw & 0x7FFF_FFFF_FFFF_FFFF, true) }
++    (raw, false)
++}
++
++/// Paint snaps every box edge with floor(v * scale + 0.5). Use the same rule for
++/// candidate stationary edges; any disagreement is caught by pixel comparison.
++priv fn snapped_edge(v: f32, scale: f32) -> u32 {
++    if !(v > 0.0) || !scale.is_finite() || scale <= 0.0 { return 0 }
++    std.f32.floor(v * scale + 0.5).to_u32()
++}
++
++/// Device dimensions of a frame: (width, height, painted ceil height). Direct
++/// casts in snap-scroll mode stop at paint's snapped bottom edge so a trailing
++/// partial row, which bottom-anchored boxes never paint, cannot be mistaken
++/// for a stationary row. Regular direct clients, including non-snap ones, and
++/// ordinary casts keep the existing ceil-sized dimensions.
++priv fn frame_size(area: base.Rect, scale: f32, snap_direct: bool) -> (u32, u32, u32) {
++    let (width, painted) = shot_size(area, scale)
++    if !snap_direct { return (width, painted, painted) }
++    let snapped = std.num.min(snapped_edge(area.h, scale), painted)
++    let height = if snapped == 0 { painted } else { snapped }
++    (width, height, painted)
++}
++
++/// Candidate CSS stationary bands converted to device rows. The top band ends
++/// at paint's snapped edge. The bottom band starts at paint's snapped bottom-box
++/// edge and reaches the bitmap's snapped bottom row, so no unpainted trailing
++/// row is frozen.
++priv fn device_bands(top_css: i32, bottom_css: i32, css_height: f32, height: u32, scale: f32) -> (u32, u32, bool) {
++    if top_css <= 0 && bottom_css <= 0 { return (0, 0, true) }
++    if height == 0 || css_height <= 0.0 { return (0, 0, false) }
++    let top: u32 = if top_css > 0 { snapped_edge(top_css.to_f32(), scale) } else { 0 }
++    if top_css > 0 && top == 0 { return (0, 0, false) }
++    let bottom: u32 = if bottom_css > 0 {
++        if css_height <= bottom_css.to_f32() { return (0, 0, false) }
++        let start = snapped_edge(css_height - bottom_css.to_f32(), scale)
++        if start >= height { return (0, 0, false) }
++        height - start
++    } else { 0 }
++    if top >= height || top.to_u64() + bottom.to_u64() >= height.to_u64() { return (0, 0, false) }
++    (top, bottom, true)
++}
++
++/// Candidate stationary device rows at a fractional device scale. The engine
++/// proof is geometric only; bb_frame verifies every reused byte before any shift
++/// metadata is published.
++priv fn fractional_bands(mut p: web.Page, delta: i32, css_height: f32, height: u32) -> (u32, u32, bool) {
++    let (top, bottom) = p.host.scroll_fixed_candidate_bands(delta)
++    if top < 0 || bottom < 0 { return (0, 0, false) }
++    return device_bands(top, bottom, css_height, height, p.host.o.scale)
++}
++
+ /// Stationary fixed/sticky rows in device rows for the current viewport.
+ /// Without a pinned box the helper is known to return (0, 0); skip its full
+ /// box and style scan.
+@@ -581,8 +644,11 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     // Snap only the displayed origin. CSS geometry and wheel deltas are untouched.
+     let y = p.host.view.scroll.y * scale
+     if direct && c.casts[i].snap_scroll { y = y.round() }
+-    let clip = base.Rect { x: p.host.view.scroll.x, y: if direct && c.casts[i].snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
+-    let (width, height) = shot_size(clip, scale)
++    let area = base.Rect { x: p.host.view.scroll.x, y: if direct && c.casts[i].snap_scroll { y / scale } else { p.host.view.scroll.y }, w: size.w, h: size.h }
++    // Direct snap-scroll frames end at paint's snapped bottom edge; all other
++    // casts keep the ceil-sized shot dimensions.
++    let (width, height, painted) = frame_size(area, scale, direct && c.casts[i].snap_scroll)
++    let clip = if height == painted { area } else { base.Rect { x: area.x, y: area.y, w: area.w, h: height.to_f32() / scale } }
+     let eligible = direct && c.casts[i].incremental && c.casts[i].every == 1 && scale >= 1.0 && scale <= 4.0 &&
+        y >= 0.0 && y < 1048576.0 && width <= 4096 && height <= 4096
+     let scene = if eligible { p.host.scroll_scene() } else { 0 }
+@@ -620,6 +686,25 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+             } else { can_reuse = false }
+         } else { can_reuse = false }
+     }
++    // Fractional scales fail the whole-device-row proof above. Ask for
++    // candidate CSS bands and convert them with paint's snap rule; bb_frame
++    // verifies every reused row against the freshly painted frame before any
++    // shifted metadata is published.
++    let fractional = false
++    if !bands_valid && eligible && aligned && scene != 0 &&
++       c.casts[i].last_w == width && c.casts[i].last_h == height &&
++       scale == c.casts[i].scale && clip.x == c.casts[i].origin_x {
++        let old_css = c.casts[i].origin_y / scale
++        let css_delta = (p.host.view.scroll.y - old_css).round().to_i32()
++        let probe = if css_delta != 0 { css_delta } else if p.host.view.scroll.y >= 1.0 { -1 } else { 1 }
++        let (tr, br, ok) = fractional_bands(mut p, probe, size.h, height)
++        if ok {
++            bands_valid = true
++            band_top = tr
++            band_bottom = br
++            fractional = true
++        }
++    }
+     // Capture the previous authoritative state before updating it. A full
+     // frame must rebuild the client's base when any display input changed,
+     // even if the new pixels happen to equal the old shared mapping.
+@@ -640,6 +725,17 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     c.casts[i].origin_x = clip.x
+     c.casts[i].origin_y = y
+     c.casts[i].origin_w = clip.w
++    // Verify-and-shift at fractional scales: the previous authoritative frame
++    // must describe the same scene and candidate bands, and the shift must fit
++    // between them. bb_frame still compares every reused byte.
++    let verify_shift = !can_reuse && fractional && bands_valid && eligible && aligned && scene != 0 &&
++        prior_scene == scene && prior_frame_key == scene &&
++        prior_top == band_top && prior_bottom == band_bottom &&
++        !prior_loader && !prior_style && !prior_fonts && !prior_geometry &&
++        !c.casts[i].preview_pending &&
++        delta != 0.0 && delta == delta.round() && delta.abs() < height.to_f32() * 0.75 &&
++        (if shift > 0 { shift.to_u64() } else { (0 - shift).to_u64() }) <= (height - band_top - band_bottom).to_u64() &&
++        (!p.host.scroll_dithers() || (shift % 8 == 0 && height % 8 == 0 && band_top % 8 == 0 && band_bottom % 8 == 0))
+     if can_reuse {
+         let t = y.round().to_i64()
+         let count = if shift > 0 { shift.to_u32() } else { (0 - shift).to_u32() }
+@@ -752,7 +848,18 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+         prior_loader || prior_style || prior_fonts || prior_geometry ||
+         prior_top != full_top || prior_bottom != full_bottom
+     let compare: i32 = if same && !invalidated { 1 } else { 0 }
+-    let rows = if direct { Replies.frame(c.casts[i].surface, px, w, h, compare, 0, 0, 0) } else { 0 }
++    let rows: u64 = 0
++    let verified_shift = false
++    if direct {
++        if verify_shift {
++            let raw = Replies.frame(c.casts[i].surface, px, w, h, FRAME_VERIFY, shift, band_top, band_bottom)
++            let (span, exact) = decode_frame_reply(raw)
++            rows = span
++            verified_shift = exact
++        } else {
++            rows = Replies.frame(c.casts[i].surface, px, w, h, compare, 0, 0, 0)
++        }
++    }
+     if rows == std.u64.MAX {
+         // Identical to the previous valid frame: compare=1 was only requested
+         // when nothing was invalidated, so keep the cache and state intact.
+@@ -762,6 +869,13 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
+     }
+     c.casts[i].last_w = if rows != 0 { w } else { 0 }
+     c.casts[i].last_h = if rows != 0 { h } else { 0 }
++    if verified_shift {
++        c.casts[i].scene = scene_now
++        c.casts[i].frame_key = scene_now
++        publish_rows(mut c, i, rows, shift, band_top, band_bottom)
++        p.host.o.scale = was
++        return
++    }
+     if rows != 0 {
+         c.casts[i].retained.clear()
+         c.casts[i].scene = scene_now
+diff --git a/pkg/engine/web/scroll_fixed.blood b/pkg/engine/web/scroll_fixed.blood
+index d5de6ae..0a97dfa 100644
+--- a/pkg/engine/web/scroll_fixed.blood
++++ b/pkg/engine/web/scroll_fixed.blood
+@@ -27,6 +27,22 @@ priv struct FixedBand {
+ /// rounded, partially covering, non-integer, non-device-aligned, overlapping
+ /// or transitioning fixed/sticky boxes all return `(-1, -1)`.
+ pub fn Host.scroll_fixed_bands(mut h: Host, delta: i32) -> (i32, i32) {
++    scroll_fixed_check(mut h, delta, true)
++}
++
++/// Candidate stationary top and bottom CSS row counts for a fractional
++/// device scale.
++///
++/// Runs the same conservative geometry proof as `scroll_fixed_bands` but skips
++/// the whole-device-row alignment gate. The caller converts these CSS rows to
++/// device rows with paint's edge snap rule and must compare every reused row
++/// against a freshly painted full frame before publishing any shifted
++/// metadata. `(-1, -1)` still means the geometry is unsafe.
++pub fn Host.scroll_fixed_candidate_bands(mut h: Host, delta: i32) -> (i32, i32) {
++    scroll_fixed_check(mut h, delta, false)
++}
++
++priv fn scroll_fixed_check(mut h: Host, delta: i32, exact: bool) -> (i32, i32) {
+     // A current tree without pins cannot need stationary rows. This is the
+     // common scroll path: skip ensure_layout, repin and every tree scan.
+     let clean = h.view.parent == NO_SLOT && !h.view.layout_dirty && !h.view.sheets_dirty &&
+@@ -214,9 +230,9 @@ pub fn Host.scroll_fixed_bands(mut h: Host, delta: i32) -> (i32, i32) {
+     let content = rows - top - bottom
+     let step = if delta < 0 { -delta } else { delta }
+     if step > content { return (-1, -1) }
+-    if !device_aligned(height, scale) || !device_aligned(top.to_f32(), scale) ||
++    if exact && (!device_aligned(height, scale) || !device_aligned(top.to_f32(), scale) ||
+        !device_aligned(bottom.to_f32(), scale) || !device_aligned(delta.to_f32(), scale) ||
+-       !device_aligned(scroll_y, scale) || !device_aligned(old_y, scale) { return (-1, -1) }
++       !device_aligned(scroll_y, scale) || !device_aligned(old_y, scale)) { return (-1, -1) }
+     if !bands_clear_of_content(t, st, stationaries, top, bottom, rows, width, scroll_x, scroll_y, delta,
+         exterior, inner_right) {
+         return (-1, -1)
+diff --git a/pkg/engine/web/scroll_fixed_tests.blood b/pkg/engine/web/scroll_fixed_tests.blood
+new file mode 100644
+index 0000000..d429e38
+--- /dev/null
++++ b/pkg/engine/web/scroll_fixed_tests.blood
+@@ -0,0 +1,52 @@
++namespace web
++
++priv const FIXTURE: str = """
++    <!doctype html><html><head><style>
++    html,body{margin:0;background:rgb(16,20,24)}
++    #fixed{position:fixed;top:0;left:0;right:0;height:36px;background:rgb(7,211,173);z-index:10}
++    #sticky{position:sticky;top:36px;height:32px;margin-top:36px;background:rgb(244,162,97);z-index:9}
++    .row{height:24px}
++    #blocker{position:fixed;left:0;right:0;bottom:0;height:44px;background:rgb(106,76,147);z-index:20}
++    </style></head><body>
++    <div id="fixed"></div><div id="sticky"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div class="row"></div><div class="row"></div><div class="row"></div><div class="row"></div>
++    <div id="blocker"></div></body></html>
++    """
++
++test "fractional scales accept candidate stationary bands while exact bands reject" {
++    let scale: f32 = 101.0 / 96.0
++    let p = Page.open(net.Handle.offline()?, PageOptions { width:1120.0, height:674.0, scale:scale, scripts:true, visuals:false })
++    defer p.close()
++    p.host.bar_width = 15.0
++    p.host.bar_thin = 10.0
++    p.host.bar_overlay = false
++    p.host.view.layout_dirty = true
++    p.host.set_content(FIXTURE, "https://example.test/")
++    let _ = p.evaluate("scrollTo(0,24)")?
++    let (et, eb) = p.host.scroll_fixed_bands(24)
++    assert et == -1 && eb == -1
++    let (ct, cb) = p.host.scroll_fixed_candidate_bands(24)
++    assert ct == 68 && cb == 44
++}
++
++test "whole-device-row scales keep the exact stationary band contract" {
++    let p = Page.open(net.Handle.offline()?, PageOptions { width:1120.0, height:674.0, scale:1.0, scripts:true, visuals:false })
++    defer p.close()
++    p.host.bar_width = 15.0
++    p.host.bar_thin = 10.0
++    p.host.bar_overlay = false
++    p.host.view.layout_dirty = true
++    p.host.set_content(FIXTURE, "https://example.test/")
++    let _ = p.evaluate("scrollTo(0,24)")?
++    let (et, eb) = p.host.scroll_fixed_bands(24)
++    assert et == 68 && eb == 44
++    let (ct, cb) = p.host.scroll_fixed_candidate_bands(24)
++    assert ct == 68 && cb == 44
++}
